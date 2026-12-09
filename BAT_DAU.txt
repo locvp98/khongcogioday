@@ -1,0 +1,12 @@
+WINDOWS
+1. Cài Python 3.10 trở lên từ python.org. Trong bộ cài, chọn Add python.exe to PATH và giữ tùy chọn Tcl/Tk.
+2. Nhấp đúp mo_phan_mem.bat. Lần đầu cần Internet để tải thư viện và Chromium nếu chưa có Google Chrome.
+3. Khi cửa sổ ứng dụng mở, thiết lập tài khoản Muse trong Cài đặt.
+
+MACOS
+1. Cài Python 3.10+ (python.org) và Google Chrome nếu máy chưa có.
+2. Nhấp đúp cai_dat.command một lần. Cần Internet để tải thư viện.
+3. Nhấp đúp mo_phan_mem.command và thiết lập tài khoản Muse trong Cài đặt.
+   (Nếu macOS chặn: chuột phải vào file > Open.)
+
+Nếu dùng Android, cài APK kèm theo và lấy liên kết mới ở Cài đặt > Điều khiển điện thoại.

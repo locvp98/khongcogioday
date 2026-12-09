@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse · Điều khiển PC</title>
+<style>
+  :root{color-scheme:dark;font:16px Inter,system-ui,sans-serif;background:#101827;color:#edf4ff}
+  body{max-width:42rem;margin:0 auto;padding:1rem}
+  header,article{background:#19283c;padding:1rem;margin-bottom:1rem;border-radius:.8rem}
+  h1,h2{margin:0 0 .55rem;overflow-wrap:anywhere}h2{font-size:1.1rem}
+  p{color:#c5d4e8;white-space:pre-wrap}
+  button,select{font:inherit;min-height:44px;border:1px solid #47617d;border-radius:.45rem;padding:.5rem;color:inherit;background:#203754}
+  select{width:100%;margin-bottom:.65rem}
+  button{margin-right:.5rem;cursor:pointer}button:disabled{opacity:.55}
+  .button-row{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:16px}
+  .button-row button{margin-right:0}
+  #capture-gallery{display:flex;overflow-x:auto;gap:10px;scroll-snap-type:x mandatory}
+  #capture-gallery figure{flex:0 0 100%;min-width:0;margin:0;scroll-snap-align:start}
+  #capture-gallery img{display:block;width:100%;border-radius:.5rem}
+  #capture-gallery figcaption{padding:.5rem 0;font-weight:bold}
+  #capture-viewer{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:#000}
+  #capture-viewer img{display:block;width:100%;height:100%;object-fit:cover;object-position:center}
+  #capture-viewer button{position:absolute;top:max(12px,env(safe-area-inset-top));right:12px;width:44px;height:44px;margin:0;padding:0;border-radius:50%;background:#162031;color:white;font-size:1.6rem}
+  .account-strip{display:flex;gap:.5rem;overflow-x:auto;padding:.4rem 0 .65rem;max-width:100%}
+  .account-strip button,.account-strip span{flex:0 0 auto}
+  .account-strip span{padding:.55rem;background:#253147;border-radius:.45rem}
+  .account-strip button[aria-pressed="true"]{background:#21d0dc;color:#102431}
+  #stop{background:#73353c}
+  #prompt-modal{position:fixed;inset:0;z-index:10;background:#0009;display:flex;align-items:center;justify-content:center;padding:1rem}
+  #prompt-modal[hidden]{display:none}
+  .prompt-panel{width:min(100%,38rem);background:#19283c;border:1px solid #47617d;border-radius:.8rem;padding:1rem;box-shadow:0 1rem 3rem #0008}
+  .prompt-panel textarea{box-sizing:border-box;width:100%;min-height:11rem;resize:vertical;background:#101827;color:#edf4ff;border:1px solid #47617d;border-radius:.45rem;padding:.75rem;font:inherit;line-height:1.45}
+  .prompt-panel .button-row{margin-top:16px}
+  #prompt-send{background:#236c59}#prompt-exit{background:#37485d}
+  #prompt-result{min-height:1.3em;margin:.5rem 0 0}
+  .tab-state{display:inline-block;padding:.35rem .65rem;border-radius:.5rem;font-weight:700;background:#263a52}
+  .tab-state[data-state="running"]{background:#174666;color:#d1f2ff}
+  .tab-state[data-state="check"]{background:#65421c;color:#ffe6ad}
+  .tab-state[data-state="done"]{background:#165340;color:#d3ffed}
+</style>
+<header>
+  <h1>Muse · Điều khiển PC</h1>
+  <p id="status" role="status">Đang kết nối…</p>
+  <button id="stop" disabled>Dừng tất cả</button>
+</header>
+<article id="capture" hidden>
+  <h2 id="capture-title"></h2>
+  <p id="capture-message" role="status"></p>
+  <div id="capture-gallery" aria-label="Ảnh Chrome Muse, vuốt ngang để xem"></div>
+  <dialog id="capture-viewer" aria-label="Ảnh Chrome toàn màn hình">
+    <img alt="">
+    <button type="button" aria-label="Đóng ảnh" autofocus>×</button>
+  </dialog>
+</article>
+<div id="prompt-modal" hidden>
+  <section class="prompt-panel" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
+    <h2 id="prompt-title">Gửi nội dung vào Muse</h2>
+    <p id="prompt-target"></p>
+    <select id="prompt-account" aria-label="Tài khoản gửi prompt"></select>
+    <textarea id="prompt-text" maxlength="12000" placeholder="Nhập nội dung gửi vào ô prompt trên Chrome Muse…"></textarea>
+    <p id="prompt-result" role="status"></p>
+    <div class="button-row">
+      <button id="prompt-send">Gửi</button>
+      <button id="prompt-exit">Thoát</button>
+    </div>
+  </section>
+</div>
+<main id="tabs"></main>
+<script>
+const token = location.hash.slice(1);
+const headers = {Authorization: 'Bearer ' + token};
+const status = document.querySelector('#status');
+const tabs = document.querySelector('#tabs');
+const stop = document.querySelector('#stop');
+let rendered = '';
+let pending = false;
+let capturing = false;
+let sendingText = false;
+let promptTarget = null;
+let captureUrls = [];
+const captureViewer = document.querySelector('#capture-viewer');
+captureViewer.querySelector('button').onclick = () => captureViewer.close();
+captureViewer.addEventListener('close', () => captureViewer.querySelector('img').removeAttribute('src'));
+async function send(action, tab, account, request_id) {
+  const independent = action === 'pause' || action === 'reset';
+  if (!independent && pending) return false;
+  if (!independent) pending = true;
+  try {
+    const response = await fetch('/command', {method:'POST',
+      headers:{...headers,'Content-Type':'application/json'},
+      body:JSON.stringify({action,tab,account,request_id})});
+    status.textContent = !response.ok ? 'PC từ chối lệnh.' : action === 'reset'
+      ? 'Đã gửi Reset. Khi chạy lại, PC tìm ô prompt tối đa 3 lần, mỗi lần 30 giây.'
+      : 'Đã gửi lệnh tới PC…';
+    return response.ok;
+  } catch (_) {
+    status.textContent = 'Mất kết nối với PC.';
+    return false;
+  } finally { if (!independent) pending = false; }
+}
+async function requestChromeImage(tab, account) {
+  const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  if (!await send('screenshot', tab.key, account.id, requestId)) {
+    throw new Error('Không gửi được lệnh chụp ảnh tới PC.');
+  }
+  const query = new URLSearchParams({tab:tab.key, id:requestId});
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const response = await fetch('/screenshot?' + query, {
+      headers, signal:AbortSignal.timeout(5000)
+    });
+    if (response.status === 404) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      continue;
+    }
+    if (response.status === 409) throw new Error(await response.text());
+    if (!response.ok) throw new Error('Không nhận được ảnh Chrome.');
+    return response.blob();
+  }
+  throw new Error('Hết thời gian chờ ảnh.');
+}
+async function captureChrome(tab) {
+  if (capturing) return;
+  const accounts = tab.active_accounts?.length ? tab.active_accounts
+    : tab.selected ? [{id:tab.selected,label:tab.accounts.find(a => a.id === tab.selected)?.label || tab.name}] : [];
+  if (!accounts.length) return;
+  capturing = true;
+  const panel = document.querySelector('#capture');
+  const message = document.querySelector('#capture-message');
+  const gallery = document.querySelector('#capture-gallery');
+  captureUrls.forEach(url => URL.revokeObjectURL(url));
+  captureUrls = [];
+  gallery.replaceChildren();
+  gallery.scrollLeft = 0;
+  panel.hidden = false;
+  document.querySelector('#capture-title').textContent = 'Ảnh Chrome · ' + tab.name;
+  panel.scrollIntoView({block:'start'});
+  let received = 0;
+  try {
+    // PC keeps one screenshot result per tab, so request the next only after reading the current result.
+    for (const [index, account] of accounts.entries()) {
+      message.textContent = 'Đang lấy ảnh ' + (index + 1) + '/' + accounts.length
+        + ' · ' + account.label + (index ? ' · Vuốt ngang để xem' : '');
+      const slide = document.createElement('figure');
+      const caption = document.createElement('figcaption');
+      caption.textContent = (index + 1) + '/' + accounts.length + ' · ' + account.label;
+      slide.append(caption);
+      try {
+        const url = URL.createObjectURL(await requestChromeImage(tab, account));
+        captureUrls.push(url);
+        const image = document.createElement('img');
+        image.src = url;
+        image.alt = 'Ảnh Muse · ' + account.label;
+        image.onclick = () => {
+          const fullImage = captureViewer.querySelector('img');
+          fullImage.src = image.src;
+          fullImage.alt = image.alt;
+          captureViewer.showModal();
+        };
+        slide.append(image);
+        received++;
+      } catch (error) {
+        const failure = document.createElement('p');
+        failure.textContent = error.message;
+        slide.append(failure);
+      }
+      gallery.append(slide);
+    }
+    message.textContent = 'Đã nhận ' + received + '/' + accounts.length + ' ảnh'
+      + (accounts.length > 1 ? ' · Vuốt ngang để xem từng Chrome.' : '.');
+  } finally {
+    capturing = false;
+  }
+}
+function openPrompt(tab) {
+  promptTarget = tab;
+  document.querySelector('#prompt-target').textContent = 'Tab: ' + tab.name;
+  document.querySelector('#prompt-text').value = '';
+  const result = document.querySelector('#prompt-result');
+  result.style.color = '';
+  const account = document.querySelector('#prompt-account');
+  account.replaceChildren(new Option('Chọn tài khoản gửi', ''));
+  for (const option of tab.prompt_accounts || []) account.add(new Option(option.label, option.id));
+  account.value = (tab.prompt_accounts || []).some(option => option.id === tab.selected) ? tab.selected : '';
+  result.textContent = account.options.length === 1 ? 'Hãy mở Chrome Muse của tài khoản trong tab trên PC.' : '';
+  document.querySelector('#prompt-send').disabled = account.options.length === 1;
+  document.querySelector('#prompt-modal').hidden = false;
+  setTimeout(() => document.querySelector('#prompt-text').focus(), 0);
+}
+async function submitPrompt() {
+  if (!promptTarget || sendingText) return;
+  const text = document.querySelector('#prompt-text').value;
+  const message = document.querySelector('#prompt-result');
+  const account = document.querySelector('#prompt-account').value;
+  if (!account) { message.textContent = 'Hãy chọn tài khoản Muse cho tab này.'; return; }
+  if (!text.trim()) { message.textContent = 'Hãy nhập nội dung trước khi gửi.'; return; }
+  sendingText = true;
+  const button = document.querySelector('#prompt-send');
+  button.disabled = true;
+  message.textContent = 'Đang gửi lệnh tới PC…';
+  const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  try {
+    const response = await fetch('/command', {method:'POST',
+      headers:{...headers,'Content-Type':'application/json'},
+      body:JSON.stringify({action:'send_text',tab:promptTarget.key,account,text,request_id:requestId})});
+    if (!response.ok) throw new Error('PC chưa nhận được lệnh. Kiểm tra kết nối rồi thử lại.');
+    message.textContent = 'PC đang gửi vào chat hiện tại…';
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1800));
+      const resultResponse = await fetch('/command-result?id=' + encodeURIComponent(requestId),
+        {headers,signal:AbortSignal.timeout(5000)});
+      if (resultResponse.status === 404) continue;
+      if (!resultResponse.ok) throw new Error('Không đọc được kết quả lệnh từ PC.');
+      const result = await resultResponse.json();
+      message.textContent = result.message || (result.ok ? 'Đã gửi vào Muse.' : 'Không gửi được.');
+      message.style.color = result.ok ? '#8de5c3' : '#ffb4b4';
+      return;
+    }
+    message.textContent = 'Chưa xác nhận được kết quả. Hãy kiểm tra Chrome Muse trước khi gửi lại.';
+  } catch (error) {
+    message.textContent = error.message;
+    message.style.color = '#ffb4b4';
+  } finally {
+    sendingText = false;
+    button.disabled = false;
+  }
+}
+document.querySelector('#prompt-send').onclick = submitPrompt;
+document.querySelector('#prompt-exit').onclick = () => { document.querySelector('#prompt-modal').hidden = true; promptTarget = null; };
+document.querySelector('#prompt-modal').addEventListener('click', event => {
+  if (event.target.id === 'prompt-modal') document.querySelector('#prompt-exit').click();
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !document.querySelector('#prompt-modal').hidden) {
+    document.querySelector('#prompt-exit').click();
+  }
+});
+const accountOverview = document.createElement('article');
+tabs.before(accountOverview);
+function render(state) {
+  const content = JSON.stringify([state.tabs,state.accounts]);
+  if (content === rendered || document.activeElement?.tagName === 'SELECT') return;
+  rendered = content;
+  const scrollOffsets = new Map([...document.querySelectorAll('.account-strip')]
+    .map(strip => [strip.dataset.strip, strip.scrollLeft]));
+  const openAll = document.createElement('button');
+  openAll.textContent = 'Mở tất cả Chrome';
+  openAll.onclick = () => send('open_all_chrome');
+  const overview = document.createElement('div');
+  overview.className = 'account-strip';
+  overview.dataset.strip = 'overview';
+  overview.setAttribute('aria-label','Tài khoản Muse · vuốt ngang để xem');
+  for (const account of state.accounts || []) {
+    const label = document.createElement('span');
+    label.textContent = account.label + ' · ' + account.state;
+    overview.append(label);
+  }
+  accountOverview.replaceChildren(openAll,overview);
+  tabs.replaceChildren();
+  for (const tab of state.tabs || []) {
+    const card = document.createElement('article');
+    const title = document.createElement('h2');
+    title.textContent = tab.name;
+    const badge = document.createElement('span');
+    badge.className = 'tab-state';
+    badge.textContent = tab.state || 'CHỜ';
+    if (badge.textContent.startsWith('CẦN KIỂM TRA')) badge.dataset.state = 'check';
+    else if (badge.textContent.startsWith('HOÀN THÀNH')) badge.dataset.state = 'done';
+    else if (tab.running) badge.dataset.state = 'running';
+    const details = document.createElement('p');
+    details.textContent = [tab.phase, tab.details].filter(Boolean).join('\n');
+    const account = document.createElement('select');
+    account.setAttribute('aria-label','Tài khoản Muse');
+    account.add(new Option('Chọn tài khoản', ''));
+    for (const option of tab.accounts) account.add(new Option(option.label, option.id));
+    account.value = tab.selected || '';
+    account.disabled = tab.running;
+    account.onchange = () => { rendered = ''; send('account', tab.key, account.value); account.blur(); };
+    const backup = document.createElement('select');
+    backup.setAttribute('aria-label','Tài khoản dự phòng');
+    backup.add(new Option('Không dùng tài khoản dự phòng', ''));
+    for (const option of tab.backup_accounts || []) backup.add(new Option('Dự phòng · ' + option.label, option.id));
+    backup.value = tab.backup || '';
+    backup.disabled = tab.running;
+    backup.onchange = () => { rendered = ''; send('backup_account', tab.key, backup.value); backup.blur(); };
+    const run = document.createElement('button');
+    run.textContent = tab.paused ? 'Tiếp tục' : 'Chạy tab';
+    run.disabled = tab.running || !tab.selected;
+    run.onclick = () => send('run', tab.key);
+    const pause = document.createElement('button');
+    pause.textContent = 'Tạm dừng';
+    pause.onclick = () => send('pause', tab.key);
+    const open = document.createElement('button');
+    open.textContent = 'Mở Chrome Muse';
+    open.disabled = tab.running || !tab.selected;
+    open.onclick = () => send('open_chrome', tab.key);
+    const select = document.createElement('button');
+    select.textContent = tab.active ? 'Đang chọn trên PC' : 'Chọn tab trên PC';
+    select.disabled = tab.active;
+    select.onclick = () => send('select_tab', tab.key);
+    const reset = document.createElement('button');
+    reset.textContent = 'Reset tab';
+    reset.onclick = () => send('reset', tab.key);
+    const screenshot = document.createElement('button');
+    screenshot.textContent = 'Chụp màn hình Chrome';
+    screenshot.disabled = !tab.selected && !tab.active_accounts?.length;
+    screenshot.onclick = () => captureChrome(tab);
+    const sendPrompt = document.createElement('button');
+    sendPrompt.textContent = 'Gửi prompt';
+    sendPrompt.onclick = () => openPrompt(tab);
+    const actions = document.createElement('div');
+    actions.className = 'button-row';
+    actions.append(select,open,run,pause,reset,screenshot,sendPrompt);
+    const chain = document.createElement('button');
+    chain.textContent = tab.chain === false ? 'Nối cảnh: Tắt' : 'Nối cảnh: Bật';
+    chain.disabled = tab.running;
+    chain.onclick = () => send('toggle_chain',tab.key);
+    card.append(title,badge,details,account,chain);
+    if (tab.chain !== false) card.append(backup);
+    const strip = document.createElement('div');
+    strip.className = 'account-strip';
+    strip.dataset.strip = 'tab:' + tab.key;
+    strip.setAttribute('aria-label','Tài khoản của tab · vuốt ngang để xem');
+    if (tab.running) {
+      for (const member of tab.active_accounts || []) {
+        const label = document.createElement('span');
+        label.textContent = member.label + ' · ' + member.state;
+        strip.append(label);
+      }
+    } else if (tab.chain === false) {
+      for (const member of tab.parallel_choices || []) {
+        const toggle = document.createElement('button');
+        toggle.textContent = member.label;
+        toggle.setAttribute('aria-pressed', String((tab.parallel || []).includes(member.id)));
+        toggle.onclick = () => send('toggle_parallel',tab.key,member.id);
+        strip.append(toggle);
+      }
+    }
+    if (strip.childElementCount) {
+      const hint = document.createElement('p');
+      hint.textContent = tab.running ? 'Vuốt ngang để xem trạng thái từng Chrome.'
+        : 'Vuốt ngang để chọn thêm tài khoản chạy song song.';
+      card.append(hint,strip);
+    }
+    card.append(actions);
+    tabs.append(card);
+  }
+  for (const strip of document.querySelectorAll('.account-strip')) {
+    strip.scrollLeft = scrollOffsets.get(strip.dataset.strip) || 0;
+  }
+}
+stop.onclick = () => { if (confirm('Dừng tất cả tab đang chạy?')) send('stop'); };
+async function refresh() {
+  try {
+    if (!token) throw new Error('Mở liên kết ghép nối hiển thị trên PC.');
+    const response = await fetch('/status', {headers,signal:AbortSignal.timeout(5000)});
+    if (!response.ok) throw new Error('Liên kết đã hết hiệu lực. Lấy lại liên kết trên PC.');
+    const state = await response.json();
+    status.textContent = state.notice || 'Đã kết nối với PC.';
+    stop.disabled = !state.running;
+    render(state);
+  } catch (error) {
+    status.textContent = error instanceof TypeError ? 'Mất kết nối với PC.' : error.message;
+    stop.disabled = true;
+    tabs.replaceChildren();
+    accountOverview.replaceChildren();
+    rendered = '';
+  }
+  setTimeout(refresh, 1800);
+}
+refresh();
+</script>

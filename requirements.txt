@@ -1,0 +1,5 @@
+playwright>=1.47,<2
+Pillow>=10.4,<13
+tkinterdnd2>=0.4.2,<1
+imageio-ffmpeg>=0.5.1,<1
+certifi>=2024.0.0

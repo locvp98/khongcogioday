@@ -1,0 +1,1 @@
+"""Muse Batch Image Studio."""
