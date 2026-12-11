@@ -355,6 +355,8 @@ class VideoParallelApp(tk.Tk):
         self.first_ref_var = tk.StringVar(value=self.config_data.get('first_reference',''))
         self.timeout_var = tk.IntVar(value=int(self.config_data.get('video_timeout',600)))
         self.pause_var = tk.IntVar(value=int(self.config_data.get('pause_seconds',15)))
+        self.default_max_accounts_var = tk.IntVar(value=int(self.config_data.get('default_max_accounts',10)))
+        self.default_open_batch_size_var = tk.IntVar(value=int(self.config_data.get('default_open_batch_size',5)))
         self.summary_var = tk.StringVar(value='Chưa chọn thư mục. Chọn thư mục có promt_video/*.txt.')
         self.notice_var = tk.StringVar(value='Sẵn sàng · mỗi TXT = một tab = một Chrome')
         self.account_choice_var = tk.StringVar()
@@ -554,6 +556,14 @@ class VideoParallelApp(tk.Tk):
         self._lbl(p,'CÀI ĐẶT CHUNG — áp dụng cho tất cả các tab video',size=14,bold=True).pack(anchor='w')
         self._lbl(p,'Cài thư viện Python một lần duy nhất; mọi Chrome có profile tách biệt.',color=MUTED).pack(anchor='w',pady=(4,10))
         opt=tk.Frame(p,bg=PANEL);opt.pack(fill='x')
+        self._lbl(opt,'Mặc định tối đa TK',color=MUTED).grid(row=1,column=0,sticky='w',pady=8)
+        tk.Spinbox(opt,from_=1,to=999,textvariable=self.default_max_accounts_var,bg=SIDEBAR,fg=FG,
+                   width=9,buttonbackground=PANEL2,insertbackground=FG,relief='flat',
+                   highlightbackground=BORDER,highlightthickness=1).grid(row=1,column=1,sticky='w',padx=8)
+        self._lbl(opt,'Mặc định TK mở cùng lúc',color=MUTED).grid(row=1,column=2,sticky='e',padx=12)
+        tk.Spinbox(opt,from_=1,to=999,textvariable=self.default_open_batch_size_var,bg=SIDEBAR,fg=FG,
+                   width=9,buttonbackground=PANEL2,insertbackground=FG,relief='flat',
+                   highlightbackground=BORDER,highlightthickness=1).grid(row=1,column=3,sticky='w',padx=8)
         self._lbl(opt,'Chờ video (giây)',color=MUTED).grid(row=2,column=0,sticky='w',pady=8)
         tk.Spinbox(opt,from_=180,to=3600,textvariable=self.timeout_var,bg=SIDEBAR,fg=FG,
                    width=9,buttonbackground=PANEL2,insertbackground=FG,relief='flat',
@@ -562,7 +572,6 @@ class VideoParallelApp(tk.Tk):
         tk.Spinbox(opt,from_=0,to=300,textvariable=self.pause_var,bg=SIDEBAR,fg=FG,
                    width=9,buttonbackground=PANEL2,insertbackground=FG,relief='flat',
                    highlightbackground=BORDER,highlightthickness=1).grid(row=2,column=3,sticky='w',padx=8)
-        opt.columnconfigure(1,weight=1)
         self._lbl(p,'Chế độ nối cảnh: A.txt và B.txt xử lý song song trên hai Chrome; trong A là A1 → A2, trong B là B1 → B2. KHÔNG truyền frame giữa các tab.',color=MUTED,size=9).pack(anchor='w',pady=(10,0))
         account_actions = tk.Frame(settings_content, bg=BG)
         account_actions.pack(fill='x', padx=10, pady=(7, 0))
@@ -664,11 +673,15 @@ class VideoParallelApp(tk.Tk):
                   'source_root':self.source_var.get().strip(), 'url':self.url_var.get().strip(),
                   'chain_last_frame':True, 'first_reference':self.first_ref_var.get().strip(),
                   'video_timeout':int(self.timeout_var.get()), 'pause_seconds':int(self.pause_var.get()),
+                  'default_max_accounts':int(self.default_max_accounts_var.get()),
+                  'default_open_batch_size':int(self.default_open_batch_size_var.get()),
                   'selectors':{'prompt':self.prompt_var.get().strip(),'generate':self.send_var.get().strip(),
                                'image':self.config_data['selectors'].get('image','button > img'),
                                'new_chat':self.new_chat_var.get().strip()}}
-            if not 180 <= opts['video_timeout'] <= 3600 or not 0 <= opts['pause_seconds'] <= 300:
-                raise ValueError('Chờ video phải 180–3600 giây; nghỉ 0–300 giây.')
+            if (not 180 <= opts['video_timeout'] <= 3600 or not 0 <= opts['pause_seconds'] <= 300
+                    or not 1 <= opts['default_max_accounts'] <= 999
+                    or not 1 <= opts['default_open_batch_size'] <= 999):
+                raise ValueError('Chờ video: 180–3600 giây; nghỉ: 0–300 giây; hai mặc định số tài khoản: 1–999.')
             if not opts['selectors']['prompt'] or not opts['selectors']['generate']:
                 raise ValueError('Cần có selector ô nhập và nút Send.')
             if opts['first_reference']:
@@ -851,7 +864,7 @@ class VideoParallelApp(tk.Tk):
             gradient=('#5140f4','#9518df'),roundness=6)
         group.pack(side='left')
         mode.pack(side='left', padx=(12,6))
-        limit = tk.StringVar(master=account_row, value='1')
+        limit = tk.StringVar(master=account_row, value=str(self.config_data.get('default_max_accounts',10)))
         self.tab_account_limits[key] = limit
         self._lbl(account_row,'Nhập Tối đa tk muốn chạy',size=10,color=MUTED).pack(side='left',padx=(8,8))
         limit_entry=self._entry(account_row,limit,width=6)
@@ -859,7 +872,7 @@ class VideoParallelApp(tk.Tk):
         limit_entry.pack(side='left',ipady=5)
         self.tab_account_boxes[key]=group
         self.tab_mode_controls[key] = (mode, group)
-        batch_size = tk.StringVar(master=account_row, value='4')
+        batch_size = tk.StringVar(master=account_row, value=str(self.config_data.get('default_open_batch_size',5)))
         self.tab_open_batch_sizes[key] = batch_size
         self._lbl(account_row,'Số TK mở cùng lúc',size=10,color=MUTED).pack(side='left',padx=8)
         batch_entry = self._entry(account_row,batch_size,width=6)
@@ -2388,7 +2401,7 @@ class VideoParallelApp(tk.Tk):
         try:
             batch_size = max(1, min(999, int(batch_field.get())))
         except ValueError:
-            batch_size = 4
+            batch_size = int(self.config_data.get('default_open_batch_size',5))
         batch_field.set(str(batch_size))
         opts=RunOptions(file_path=item.source,output_root=item.output,direct_folder=True,media_type='video',
                         chain_last_frame=chain,
