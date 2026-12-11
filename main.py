@@ -1701,7 +1701,7 @@ class VideoParallelApp(tk.Tk):
             self._pause_from_mobile(key)
             return
         if key in self.paused_tabs and key not in self.running.values():
-            self._resume_tab(key)
+            self._vpn_gate(lambda: self._resume_tab(key))
             return
         if not self.scheduler or key not in self.scheduler.claimed:
             return
@@ -1720,8 +1720,11 @@ class VideoParallelApp(tk.Tk):
         if key in self.scheduler.claimed:return
         aid=self.account_picker.selected.get(key)
         if not aid:
+            if not self._chain_enabled(key):
+                self._resume_automatic_tab(key)
+                return
             messagebox.showwarning('Chưa chọn tài khoản',
-                'Hãy chọn tài khoản trong nút Chọn Tài Khoản trước khi tiếp tục.')
+                'Chế độ Nối cảnh: hãy chọn tài khoản trong nút Chọn Tài Khoản trước khi tiếp tục.')
             return
         if (aid in self.account_picker.opened or aid in self.running
                 or aid in self.account_hazard or not any(a['id']==aid and a.get('enabled',True)
@@ -1763,6 +1766,46 @@ class VideoParallelApp(tk.Tk):
                 self.paused_tabs.add(key)
         except Exception as exc:
             self.diagnostics.exception('PAUSE_RESUME_FAILED',exc,tab=key,account=aid)
+            messagebox.showerror('Tiếp tục sau PAUSE',str(exc))
+        finally:
+            self._refresh_tab_account_choices()
+
+    def _resume_automatic_tab(self,key):
+        """Continue a paused tab that had no hand-picked account: allocate accounts again."""
+        limit = self._automatic_account_limit(key)
+        if not limit:
+            messagebox.showwarning('Số tài khoản tối đa','Nhập số nguyên từ 1 đến 999.')
+            return
+        if key in self.auto_closing.values():
+            self.notice_var.set(f'{key}: Chrome cũ đang đóng, bấm TIẾP TỤC lại sau vài giây.')
+            return
+        try:
+            journal = journal_for(self.scheduler.items[key])
+            unfinished = [st for st in journal.status if st['state'] != 'done']
+            if not unfinished:
+                self.paused_tabs.discard(key)
+                self.notice_var.set(f'{key}: Đã có đủ MP4, không cần tiếp tục.')
+                return
+            failed = sum(st['state'] == 'failed' for st in unfinished)
+            if failed and not messagebox.askyesno('KIỂM TRA VIDEO TRƯỚC KHI CHẠY LẠI',
+                    f'Có {failed} cảnh bị lỗi; có thể Muse đã tạo video cho các cảnh này.\n\n'
+                    'Chỉ chọn CÓ nếu chấp nhận tạo lại các cảnh còn thiếu.',
+                    default='no', parent=self):
+                return
+            rearm_unfinished_for_manual_resume(journal)
+            self.scheduler.resume(key)
+            self.paused_tabs.discard(key)
+            self.manual_stop = False
+            if not self.auto_runs and not self.run_all_requested and not self.auto_closing:
+                self.auto_failed_accounts.clear()
+            self.auto_tried[key] = set()
+            self.auto_blocked.discard(key)
+            self.auto_limits[key] = limit
+            self._dispatch(only_key=key, auto_single=True)
+            if key not in self.scheduler.claimed:
+                self.paused_tabs.add(key)   # nothing started: keep the TIẾP TỤC button
+        except Exception as exc:
+            self.diagnostics.exception('PAUSE_RESUME_FAILED',exc,tab=key)
             messagebox.showerror('Tiếp tục sau PAUSE',str(exc))
         finally:
             self._refresh_tab_account_choices()

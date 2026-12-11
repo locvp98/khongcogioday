@@ -12,3 +12,4 @@
 - Thêm nút "Xóa tất cả TK", "Đóng tất cả Chrome" và hiện số lượng tài khoản.
 - Chạy lại được tab đã kết thúc còn cảnh lỗi (có hỏi xác nhận).
 - Hỗ trợ chạy thêm trên macOS; hành vi trên Windows giữ nguyên (Chromium của Playwright).
+- Nút TIẾP TỤC dùng được cho tab tự cấp tài khoản (không còn đòi chọn tài khoản) và có kiểm tra VPN.
