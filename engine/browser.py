@@ -913,7 +913,8 @@ class BrowserWorker(VideoMixin, BaseWorker):
         if stage: stage('Ảnh đã lưu · xác minh')
 
 
-    async def _probe_account(self, account: dict, selector: str, *, background=False) -> tuple[dict, Any | None]:
+    async def _probe_account(self, account: dict, selector: str, *, background=False,
+                             prompt_attempts=PROMPT_EDITOR_ATTEMPTS) -> tuple[dict, Any | None]:
         """Open its OWN persistent Chrome; accept only a visible editable prompt field.
 
         This check cannot prove remaining quota; no prompts are sent during probing.
@@ -934,7 +935,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
             url = (page.url or '').lower()
             if re.search(r'/(login|signin|sign-in|auth)(?:[/?#]|$)', url):
                 raise UnreadyAccount('Đang ở màn hình đăng nhập; hãy đăng nhập lại.')
-            locator = await self._wait_for_prompt_control(page, selector)
+            locator = await self._wait_for_prompt_control(page, selector, attempts=prompt_attempts)
             editable = await locator.evaluate("""(el) => {
               const tag = el.tagName.toLowerCase();
               const editor = tag==='textarea' || (tag==='input' && !['button','submit','hidden'].includes(el.type))
@@ -963,7 +964,8 @@ class BrowserWorker(VideoMixin, BaseWorker):
             self.log(f'[KHỞI ĐỘNG] {account["label"]}: KHÔNG SẴN SÀNG sau {time.monotonic() - probe_started:.1f}s: {reason}. Không xóa phiên Chrome.')
             return account, None
 
-    async def _ready_workers(self, accounts: list[dict], *, background=False):
+    async def _ready_workers(self, accounts: list[dict], *, background=False, batch_size=4,
+                             on_ready=None):
         """Automatic non-destructive check: 1 independent Chrome per usable account."""
         slots = allocate_workers(accounts)
         if not slots:
@@ -980,9 +982,25 @@ class BrowserWorker(VideoMixin, BaseWorker):
         # Probes are parallel: many Chrome windows, but exactly one per account.
         start_probe = time.monotonic()
         self.emit('startup_phase', f'Đang kiểm tra {len(slots)} tài khoản/Chrome...')
-        self.log(f'[KHỞI ĐỘNG] Kiểm tra song song {len(slots)} Chrome (không gửi prompt).')
-        ready = await asyncio.gather(*(self._probe_account(a, selector, background=background)
-                                      for a in accounts if a.get('enabled', True)))
+        enabled = [a for a in accounts if a.get('enabled', True)]
+        batch_size = max(1, batch_size)
+        ready = []
+        slots_by_id = {slot['account_id']: slot for slot in slots}
+
+        async def probe(account):
+            result = await self._probe_account(
+                account, selector, background=background, prompt_attempts=1)
+            _, page = result
+            if page is not None and on_ready is not None:
+                on_ready(slots_by_id[account['id']], page)
+            return result
+
+        for offset in range(0, len(enabled), batch_size):
+            if self.stop_event.is_set() or self._pause_is_requested():
+                break
+            batch = enabled[offset:offset + batch_size]
+            self.log(f'[KHỞI ĐỘNG] Kiểm tra nhóm {offset + 1}–{offset + len(batch)}/{len(enabled)} · {len(batch)} Chrome.')
+            ready.extend(await asyncio.gather(*(probe(account) for account in batch)))
         by_id = {a['id']:page for a,page in ready if page is not None}
         workers = [(slot, by_id[slot['account_id']]) for slot in slots
                    if slot['account_id'] in by_id]
@@ -1644,20 +1662,11 @@ class BrowserWorker(VideoMixin, BaseWorker):
         # Revalidate live account readiness on EACH run, without submitting a prompt.
         excluded = (excluded_accounts or set()) | getattr(self,'_closed_run_accounts',set())
         allowed_accounts = [a for a in accounts if a['id'] not in excluded]
-        workers = await self._ready_workers(allowed_accounts, background=folder_round is not None) if allowed_accounts else []
-        if test_only:
-            workers = workers[:1]
+        workers = []
         automatic = getattr(self,'_automatic_run',False)
-        if not workers and not automatic:
-            raise RuntimeError('Không có tài khoản Muse nào sẵn sàng. Hãy kiểm tra Chrome, '
-                               'đăng nhập và chọn lại Ô nhập prompt rồi thử lại.')
         tasks: asyncio.PriorityQueue[tuple[int, int]] = asyncio.PriorityQueue()
         for idx in pending:
             tasks.put_nowait((1, idx))
-        self.emit('busy', f'Đang chạy {len(workers)} luồng trên {len({s["account_id"] for s, _ in workers})} tài khoản...')
-        self.log(f'[KHỞI ĐỘNG] BẮT ĐẦU GIAO JOB: {len(pending)} prompt cho {len(workers)} Chrome/luồng.')
-        self.emit('startup_phase', f'Đã bắt đầu phân công {len(pending)} prompt cho {len(workers)} Chrome')
-        self.log(f'{len(pending)} prompt, {len(workers)} Chrome/luồng đã xác minh. Không chuyển tài khoản để né hạn mức.')
         active = 0
         active_jobs: dict[str, set[int]] = {}
         async def retire_account(account_id, *, replace=True):
@@ -1845,14 +1854,36 @@ class BrowserWorker(VideoMixin, BaseWorker):
                     await self._sleep_between_prompts(opts.pause_seconds)
 
         admissions = getattr(self,'_parallel_admissions',None)
-        if admissions is None:
-            await asyncio.gather(*(consume(slot, page) for slot, page in workers))
-        else:
-            consumers = {asyncio.create_task(consume(slot,page)) for slot,page in workers}
-            if automatic:
-                ready_ids = {slot['account_id'] for slot, _ in workers}
+        consumers = set()
+        def start_ready(slot, page):
+            if (test_only and workers) or self.stop_event.is_set() or self._pause_is_requested():
+                return
+            workers.append((slot, page))
+            self.log(f'[KHỞI ĐỘNG] Bắt đầu giao prompt cho {slot["account_id"]} · {len(workers)} Chrome sẵn sàng.')
+            consumers.add(asyncio.create_task(consume(slot, page)))
+
+        try:
+            ready = await self._ready_workers(
+                allowed_accounts, background=folder_round is not None,
+                batch_size=opts.open_batch_size, on_ready=start_ready,
+            ) if allowed_accounts else []
+            if not ready and not automatic and not self.stop_event.is_set() and not self._pause_is_requested():
+                raise RuntimeError('Không có tài khoản Muse nào sẵn sàng. Hãy kiểm tra Chrome, '
+                                   'đăng nhập và chọn lại Ô nhập prompt rồi thử lại.')
+            if admissions is None:
+                await asyncio.gather(*consumers)
+            elif automatic and not self.stop_event.is_set() and not self._pause_is_requested():
+                ready_ids = {slot['account_id'] for slot, _ in ready}
                 consumers.update(asyncio.create_task(retire_account(a['id']))
                                  for a in allowed_accounts if a['id'] not in ready_ids)
+        except BaseException:
+            for consumer in consumers:
+                consumer.cancel()
+            await asyncio.gather(*consumers, return_exceptions=True)
+            raise
+
+        if admissions is not None:
+            opening_slots = asyncio.Semaphore(max(1, opts.open_batch_size))
 
             async def admit(account, previous_worker):
                 aid = account['id']
@@ -1865,7 +1896,10 @@ class BrowserWorker(VideoMixin, BaseWorker):
                         return
                 if self._pause_is_requested() or self.stop_event.is_set() or (tasks.empty() and not active):
                     return
-                _, page = await self._probe_account(account,sel['prompt'],background=True)
+                async with opening_slots:
+                    if self._pause_is_requested() or self.stop_event.is_set() or (tasks.empty() and not active):
+                        return
+                    _, page = await self._probe_account(account,sel['prompt'],background=True)
                 if page is None and automatic:
                     await retire_account(aid)
                 if page is None or self._pause_is_requested() or self.stop_event.is_set():

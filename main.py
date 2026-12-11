@@ -305,6 +305,7 @@ class VideoParallelApp(tk.Tk):
         self.tab_account_boxes: dict[str, RoundedButton] = {}
         self.tab_chain_vars = {}
         self.tab_account_limits = {}
+        self.tab_open_batch_sizes = {}
         self.auto_runs = set()
         self.auto_limits = {}
         self.auto_slots = {}
@@ -340,6 +341,7 @@ class VideoParallelApp(tk.Tk):
         self.tab_updated: set[str] = set()
         self.selected_key: str | None = None
         self.run_all_requested = False
+        self.followup_tabs = []
         self.manual_stop = False
         self.last_frame_poll = 0
         self.last_summary_poll = 0.0
@@ -386,7 +388,7 @@ class VideoParallelApp(tk.Tk):
                 bordercolor=[('selected', '#7b2ed1'), ('!selected', '#26314a')],
                 darkcolor=[('selected', '#7b2ed1'), ('!selected', '#26314a')])
         sty.configure('Dark.Treeview', background=PANEL, fieldbackground=PANEL, foreground=FG,
-                      rowheight=40, bordercolor=BORDER, font=(UI_FONT,10))
+                      rowheight=77, bordercolor=BORDER, font=(UI_FONT,10))
         sty.configure('Dark.Treeview.Heading', background=PANEL2, foreground=FG,
                       relief='flat', font=(UI_FONT,9,'bold'))
         sty.map('Dark.Treeview', background=[('selected', '#45405a')], foreground=[('selected',FG)])
@@ -505,23 +507,23 @@ class VideoParallelApp(tk.Tk):
         row=tk.Frame(top,bg=PANEL);row.pack(fill='x')
         self._lbl(row,'THƯ MỤC NGUỒN',size=9,color=MUTED,bold=True).pack(side='left',padx=(0,14))
         self._entry(row,self.source_var,width=12).pack(side='left',fill='x',expand=True,ipady=9)
-        self._button(row,'Chọn thư mục',self._choose_folder).pack(side='left',padx=(9,0))
+        self._button(row,'Chọn thư mục',self._choose_folder,roundness=6).pack(side='left',padx=(9,0))
         run_actions=tk.Frame(top,bg=PANEL);run_actions.pack(fill='x',pady=(10,0))
         self._button(run_actions,'Chạy tất cả các tab',lambda:self._vpn_gate(self._run_all),
-                     primary=True).pack(side='left')
+                     primary=True,roundness=6).pack(side='left')
         RoundedButton(run_actions,text='■  Dừng tất cả',command=self._stop_all,
                       bg='#69334a',fg='white',gradient=('#69334a','#69334a'),
-                      roundness=24).pack(side='left',padx=(7,0))
-        folder_button_style = dict(bg='#5548e8', fg='white',
-                                   activebackground='#7566ff', activeforeground='white',
-                                   gradient=('#5548e8', '#5548e8'), roundness=24)
+                      roundness=6).pack(side='left',padx=(7,0))
+        folder_button_style = dict(bg=run_actions.cget('bg'), fg='white',
+                                   activebackground=PANEL2, activeforeground='white',
+                                   outline='#777482', outlinewidth=2, roundness=6)
         RoundedButton(run_actions,text='Mở thư mục video',command=self._open_video_folder,
                       **folder_button_style).pack(side='left',padx=(18,0))
         RoundedButton(run_actions,text='Mở thư mục prompt',command=self._open_prompt_folder,
                       **folder_button_style).pack(side='left',padx=(7,0))
         RoundedButton(run_actions,text='Quét TXT',command=self._scan,
                       bg='#5548e8',fg='white',activebackground='#7566ff',activeforeground='white',
-                      gradient=('#5140f4','#9518df'),roundness=24).pack(side='left',padx=(7,0))
+                      gradient=('#5140f4','#9518df'),roundness=6).pack(side='left',padx=(7,0))
         self.file_tab_bar = tk.Frame(self.queue_page, bg=PANEL,
                                      highlightbackground=BORDER, highlightthickness=1)
         self.file_tab_bar.pack(fill='x', padx=8, pady=(16, 6), ipady=0)
@@ -537,6 +539,8 @@ class VideoParallelApp(tk.Tk):
 
     def _draw_settings(self):
         settings_canvas=tk.Canvas(self.settings_page,bg=BG,highlightthickness=0)
+        self.settings_canvas = settings_canvas
+        self.bind('<MouseWheel>', self._scroll_settings, add='+')
         settings_scroll=ttk.Scrollbar(self.settings_page,orient='vertical',command=settings_canvas.yview)
         settings_canvas.configure(yscrollcommand=settings_scroll.set)
         settings_canvas.pack(side='left',fill='both',expand=True)
@@ -562,14 +566,16 @@ class VideoParallelApp(tk.Tk):
         self._lbl(p,'Chế độ nối cảnh: A.txt và B.txt xử lý song song trên hai Chrome; trong A là A1 → A2, trong B là B1 → B2. KHÔNG truyền frame giữa các tab.',color=MUTED,size=9).pack(anchor='w',pady=(10,0))
         account_actions = tk.Frame(settings_content, bg=BG)
         account_actions.pack(fill='x', padx=10, pady=(7, 0))
-        self._button(account_actions,'+ Thêm TK & mở Chrome',self._add_account).pack(side='left',padx=(0,6))
-        self._button(account_actions,'Xóa tất cả TK',self._delete_all_accounts,warn=True).pack(side='left',padx=(0,6))
-        self._button(account_actions,'Mở tất cả Chrome',self._open_all_chrome).pack(side='left',padx=(0,6))
-        self._button(account_actions,'Đóng tất cả Chrome',self._close_all_chrome,warn=True).pack(side='left',padx=(0,6))
-        self._button(account_actions,'Nhập cookie từ TXT',self._import_muse_sessions).pack(side='left',padx=(0,6))
+        account_action_shape = {'roundness': 6}
+        self._button(account_actions,'+ Thêm TK & mở Chrome',self._add_account,**account_action_shape).pack(side='left',padx=(0,6))
+        self._button(account_actions,'Xóa tất cả TK',self._delete_all_accounts,warn=True,**account_action_shape).pack(side='left',padx=(0,6))
+        self._button(account_actions,'Mở tất cả Chrome',self._open_all_chrome,**account_action_shape).pack(side='left',padx=(0,6))
+        self._button(account_actions,'Đóng tất cả Chrome',self._close_all_chrome,warn=True,**account_action_shape).pack(side='left',padx=(0,6))
+        self._button(account_actions,'Nhập cookie từ TXT',self._import_muse_sessions,**account_action_shape).pack(side='left',padx=(0,6))
         RoundedButton(account_actions,text='Gửi prompt cho tài khoản',
                       command=self._show_broadcast_prompt,bg=CYAN,fg='#102431',
-                      activebackground='#58e0e9',activeforeground='#102431').pack(side='left')
+                      activebackground='#58e0e9',activeforeground='#102431',
+                      **account_action_shape).pack(side='left')
         sep=self._panel(settings_content)
         sep.pack(fill='x',padx=10,pady=7)
         acc_head=tk.Frame(sep,bg=PANEL);acc_head.pack(fill='x',pady=(0,8))
@@ -585,6 +591,7 @@ class VideoParallelApp(tk.Tk):
             self.account_tree.column(col,width=width,minwidth=width if col in ('quota','action') else 100,
                                      anchor=anchor,stretch=col in ('quota','status'))
         self.usage_bars = {}
+        self.account_row_dividers = {}
         self.chrome_open_buttons = {}
         self.delete_account_buttons = {}
         self.usage_redraw_pending = False
@@ -593,6 +600,8 @@ class VideoParallelApp(tk.Tk):
             account_scroll.set(first, last)
             self._schedule_usage_redraw()
         self.account_tree.configure(yscrollcommand=account_scroll_changed)
+        self.account_tree.bind('<MouseWheel>', self._scroll_muse_accounts)
+        account_scroll.bind('<MouseWheel>', self._scroll_muse_accounts)
         self.account_tree.bind('<Configure>', lambda _: self._schedule_usage_redraw(), add='+')
         self.account_tree.bind('<<TreeviewSelect>>', self._on_account_selection, add='+')
         self.account_tree.bind('<ButtonRelease-1>', lambda _: self._schedule_usage_redraw(), add='+')
@@ -734,6 +743,7 @@ class VideoParallelApp(tk.Tk):
         self.tab_account_boxes.clear();self.tab_pause_buttons.clear()
         self.tab_chain_vars.clear();self.tab_mode_controls.clear()
         self.tab_account_limits.clear()
+        self.tab_open_batch_sizes.clear()
         self.account_picker.clear_tabs()
         self.paused_tabs.clear();self.pause_requested.clear()
         self.pause_resume_tabs.clear()
@@ -778,6 +788,7 @@ class VideoParallelApp(tk.Tk):
                         self.tab_pictures, self.tab_render_signatures, self.tab_gallery_refresh_at, self.tab_pages,
                         self.tab_page_labels, self.cached_prompts, self.tab_account_boxes,
                         self.tab_pause_buttons, self.tab_chain_vars, self.tab_account_limits,
+                        self.tab_open_batch_sizes,
                         self.tab_mode_controls):
             mapping.pop(key, None)
         self.tab_updated.discard(key)
@@ -833,11 +844,11 @@ class VideoParallelApp(tk.Tk):
         RoundedButton(account_row,text='Chạy Tab',
                   command=lambda k=key:self._run_specific_tab(k),bg='#c94d1c',fg='#ffffff',
                   activebackground='#dc5b25',activeforeground='#ffffff',font=(UI_FONT,11,'bold'),
-                  relief='flat',padx=17,pady=10,roundness=50,cursor='hand2').pack(side='left',padx=(0,7))
+                  relief='flat',padx=17,pady=10,roundness=6,cursor='hand2').pack(side='left',padx=(0,7))
         group = RoundedButton(account_row,text='Chọn Tài Khoản',
             command=lambda k=key:self._choose_parallel_accounts(k),
             bg='#5548e8',fg='white',activebackground='#7566ff',activeforeground='white',
-            gradient=('#5140f4','#9518df'),roundness=50)
+            gradient=('#5140f4','#9518df'),roundness=6)
         group.pack(side='left')
         mode.pack(side='left', padx=(12,6))
         limit = tk.StringVar(master=account_row, value='1')
@@ -848,12 +859,16 @@ class VideoParallelApp(tk.Tk):
         limit_entry.pack(side='left',ipady=5)
         self.tab_account_boxes[key]=group
         self.tab_mode_controls[key] = (mode, group)
-        self._lbl(account_row,'Tiếp tục các cảnh chưa xong · video MP4 đã lưu được giữ lại',
-                  color=MUTED,size=9).pack(side='left',padx=12)
+        batch_size = tk.StringVar(master=account_row, value='4')
+        self.tab_open_batch_sizes[key] = batch_size
+        self._lbl(account_row,'Số TK mở cùng lúc',size=10,color=MUTED).pack(side='left',padx=8)
+        batch_entry = self._entry(account_row,batch_size,width=6)
+        batch_entry.configure(justify='center')
+        batch_entry.pack(side='left',ipady=5)
         pause=RoundedButton(account_row,text='⏸  TẠM DỪNG',command=lambda k=key:self._pause_tab(k),
                         bg='#68413a',fg='white',activebackground='#805044',
                         relief='flat',font=(UI_FONT,9,'bold'),bd=0,
-                        padx=13,pady=9,cursor='hand2',state='disabled')
+                        padx=13,pady=9,roundness=6,cursor='hand2',state='disabled')
         pause.pack(side='right')
         self.tab_pause_buttons[key]=pause
         self._refresh_tab_account_choices()
@@ -886,8 +901,8 @@ class VideoParallelApp(tk.Tk):
         pager=tk.Frame(outer,bg=BG)
         pager.pack(fill='x',pady=(3,8))
         self._lbl(pager,'DANH SÁCH VIDEO THEO SỐ CẢNH',size=10,bold=True).pack(side='left')
-        self._button(pager,'Sau →',lambda k=key:self._change_page(k,1)).pack(side='right')
-        self._button(pager,'← Trước',lambda k=key:self._change_page(k,-1)).pack(side='right',padx=5)
+        self._button(pager,'Sau →',lambda k=key:self._change_page(k,1),roundness=6).pack(side='right')
+        self._button(pager,'← Trước',lambda k=key:self._change_page(k,-1),roundness=6).pack(side='right',padx=5)
         page_label=self._lbl(pager,'Trang 1/1',color=MUTED)
         page_label.pack(side='right',padx=10)
         self.tab_page_labels[key]=page_label
@@ -936,7 +951,7 @@ class VideoParallelApp(tk.Tk):
                     self.file_tab_bar, text=label,
                     command=lambda target=tab_id: self.file_notebook.select(target),
                     bg=PANEL, fg=MUTED, activebackground='#303044', activeforeground=FG,
-                    outline='#41415a', outlinewidth=4, roundness=50,
+                    outline='#41415a', outlinewidth=4, roundness=6,
                     font=(UI_FONT, 10, 'bold'), padx=16, pady=8)
                 self.file_tab_buttons[tab_id] = button
                 button.pack(side='left')
@@ -1677,6 +1692,21 @@ class VideoParallelApp(tk.Tk):
             self._schedule_usage_redraw()
         self._refresh_tab_account_choices()
 
+    def _scroll_muse_accounts(self, event):
+        if event.delta:
+            steps = max(1, abs(event.delta) // 120) if os.name == 'nt' else abs(event.delta)
+            self.account_tree.yview_scroll(-steps if event.delta > 0 else steps, 'units')
+        return 'break'
+
+    def _scroll_settings(self, event):
+        widget = self.winfo_containing(event.x_root, event.y_root)
+        while widget is not None:
+            if widget is self.settings_page and event.delta:
+                steps = max(1, abs(event.delta) // 120) if os.name == 'nt' else abs(event.delta)
+                self.settings_canvas.yview_scroll(-steps if event.delta > 0 else steps, 'units')
+                return 'break'
+            widget = widget.master
+
     def _on_account_selection(self, _event=None):
         self._schedule_usage_redraw()
 
@@ -1698,7 +1728,19 @@ class VideoParallelApp(tk.Tk):
         visible_chrome_buttons = set()
         visible_delete_buttons = set()
         selected_id = selected[0] if selected else None
+        visible_dividers = set()
         for aid in tree.get_children():
+            row_bounds = tree.bbox(aid)
+            if row_bounds:
+                x, y, width, height = row_bounds
+                divider = self.account_row_dividers.get(aid)
+                if divider is None:
+                    divider = tk.Frame(tree, bg=BORDER, borderwidth=0)
+                    divider.bind('<MouseWheel>', self._scroll_muse_accounts)
+                    self.account_row_dividers[aid] = divider
+                divider.place(x=x, y=y + height - 1, width=width, height=1)
+                divider.lift()
+                visible_dividers.add(aid)
             chrome_state = self.account_status.get(aid, 'Chưa mở')
             can_open = (aid == selected_id
                         and aid not in self.account_picker.opened
@@ -1719,6 +1761,7 @@ class VideoParallelApp(tk.Tk):
                                 activeforeground='white', font=(UI_FONT, 8, 'bold'),
                                 padx=3, pady=1, cursor='hand2')
                             self.chrome_open_buttons[aid] = button
+                            button.bind('<MouseWheel>', self._scroll_muse_accounts)
                         button.place(x=x + 7, y=y + 1, width=button_width, height=button_height)
                         visible_chrome_buttons.add(aid)
                     delete_button = self.delete_account_buttons.get(aid)
@@ -1729,6 +1772,7 @@ class VideoParallelApp(tk.Tk):
                             activeforeground='white', font=(UI_FONT, 8, 'bold'),
                             padx=3, pady=1, cursor='hand2')
                         self.delete_account_buttons[aid] = delete_button
+                        delete_button.bind('<MouseWheel>', self._scroll_muse_accounts)
                     delete_x = x + width - button_width - 7
                     delete_button.place(x=delete_x, y=y + 1,
                                         width=button_width, height=button_height)
@@ -1746,16 +1790,16 @@ class VideoParallelApp(tk.Tk):
             if bar is None:
                 bar = tk.Canvas(tree, highlightthickness=0, bd=0)
                 bar.bind('<Button-1>', lambda _, key=aid: self._select_usage_row(key))
-                bar.bind('<MouseWheel>', lambda event: tree.event_generate('<MouseWheel>', delta=event.delta))
+                bar.bind('<MouseWheel>', self._scroll_muse_accounts)
                 self.usage_bars[aid] = bar
             bar.configure(bg='#45405a' if aid in selected else PANEL)
             bar.place(x=x, y=y, width=width, height=height)
             bar.delete('all')
             percent = float(match[1])
-            color = '#e85565' if percent >= 100 else '#efac47' if percent >= 80 else '#20cc86'
-            left, top, right, bottom = 6, 5, min(width - 6, 300), height - 5
-            radius = (bottom - top) / 2
-            center = (top + bottom) / 2
+            color = '#ba5d69' if percent >= 100 else '#b0834c' if percent >= 80 else '#448e73'
+            left, right = 6, min(width - 6, 300)
+            radius = min(12, (height - 10) / 2)
+            center = height / 2
             bar.create_line(left + radius, center, right - radius, center,
                             fill=color, width=2 * radius, capstyle=tk.ROUND)
             bar.create_line(left + radius, center, right - radius, center,
@@ -1775,6 +1819,8 @@ class VideoParallelApp(tk.Tk):
                             fill='white', font=(UI_FONT, 9, 'bold'))
         for aid in self.usage_bars.keys() - visible:
             self.usage_bars.pop(aid).destroy()
+        for aid in self.account_row_dividers.keys() - visible_dividers:
+            self.account_row_dividers.pop(aid).destroy()
         for aid in self.chrome_open_buttons.keys() - visible_chrome_buttons:
             self.chrome_open_buttons[aid].place_forget()
         for aid in self.delete_account_buttons.keys() - visible_delete_buttons:
@@ -2206,16 +2252,30 @@ class VideoParallelApp(tk.Tk):
             if (not data.get('replace', True) or lane is None or self.manual_stop
                     or self.pause_requested.get(owner) or len(slots) >= self.auto_limits[key]):
                 return
-            reserved = set(self.account_picker.selected.values())
-            available = self.account_picker.available(
-                self.config_data['accounts'], key, running_accounts=self.running,
-                hazardous_accounts=self.account_hazard | self.mobile_closing_accounts |
-                    self.auto_failed_accounts)
-            account = next((a for a in available if a['id'] not in reserved
-                            and a['id'] not in self.auto_tried[key]), None)
-            if account is None:
+            if not self._fill_automatic_slots(key):
                 self._log(f'[{key}] Hết tài khoản rảnh để thay {failed}.')
-                return
+        finally:
+            data['ack'].set()
+
+    def _fill_automatic_slots(self, key):
+        slots = self.auto_slots.get(key)
+        owner = self.scheduler.account_for(key) if self.scheduler else None
+        lane = self.lanes.get(owner)
+        admissions = getattr(lane, 'admission_requests', None)
+        if (slots is None or admissions is None or self.manual_stop
+                or owner in self.pause_requested or key in self.auto_blocked):
+            return 0
+        missing = self.auto_limits.get(key, 0) - len(slots)
+        if missing <= 0:
+            return 0
+        reserved = set(self.account_picker.selected.values())
+        available = self.account_picker.available(
+            self.config_data['accounts'], key, running_accounts=self.running,
+            hazardous_accounts=self.account_hazard | self.mobile_closing_accounts |
+                self.auto_failed_accounts)
+        group = [a for a in available if a['id'] not in reserved
+                 and a['id'] not in self.auto_tried[key]][:missing]
+        for account in group:
             aid = account['id']
             old_lane = self.lanes.get(aid)
             worker = None
@@ -2229,10 +2289,9 @@ class VideoParallelApp(tk.Tk):
             self.account_picker.opened.add(aid)
             self.parallel_runs[owner] += (aid,)
             self.account_status[aid] = 'Đang chuẩn bị tham gia'
-            lane.admission_requests.put((account, worker))
-            self._log(f'[{key}] Thay {failed} bằng {aid}.')
-        finally:
-            data['ack'].set()
+            admissions.put((account, worker))
+            self._log(f'[{key}] Bổ sung {aid} · {len(slots)}/{self.auto_limits[key]} tài khoản.')
+        return len(group)
 
     def _automatic_account_limit(self,key):
         try:
@@ -2325,13 +2384,19 @@ class VideoParallelApp(tk.Tk):
             self.backup_runs[key] = backup_run
             self.account_picker.held_primary[key] = aid
         paired = backup_run is not None
+        batch_field = self.tab_open_batch_sizes[key]
+        try:
+            batch_size = max(1, min(999, int(batch_field.get())))
+        except ValueError:
+            batch_size = 4
+        batch_field.set(str(batch_size))
         opts=RunOptions(file_path=item.source,output_root=item.output,direct_folder=True,media_type='video',
                         chain_last_frame=chain,
                         allow_previous_nonchain=bool(pause_transfer or transferred or paired or chain),
                         reference_image=self.first_ref_var.get().strip(),
                         reference_root=str(self.scheduler.root),timeout_seconds=int(self.timeout_var.get()),
                         pause_seconds=float(self.pause_var.get()),max_retries=0 if paired else 1,
-                        allow_independent_after_chain=not chain)
+                        allow_independent_after_chain=not chain, open_batch_size=batch_size)
         self.pause_resume_tabs.discard(key)
         # Only chain mode uses the chain-specific reset preparation.
         if key in self.reset_restart_tabs:
@@ -2426,10 +2491,12 @@ class VideoParallelApp(tk.Tk):
             messagebox.showerror('Chưa bật VPN Canada',msg,parent=self)
         wait()
 
-    def _run_one_checked(self,key):
+    def _run_one_checked(self,key,*,followup=False):
         if not self.running and not self._save_config():return
         if key in self.paused_tabs:
             self._resume_tab(key)
+            if not followup and key in self.running.values():
+                self._queue_followup_tabs(key)
             return
         if key in self.scheduler.blocked and key not in self.scheduler.claimed:
             self.scheduler.resume(key)
@@ -2450,7 +2517,33 @@ class VideoParallelApp(tk.Tk):
             self.auto_blocked.discard(key)
             self.auto_limits[key] = limit
         self.manual_stop=False
-        self._dispatch(only_key=key,auto_single=auto_single)
+        self._dispatch(only_key=key,auto_single=auto_single,quiet=followup)
+        if not followup and key in self.running.values():
+            self._queue_followup_tabs(key)
+
+    def _queue_followup_tabs(self, key):
+        pending = set(self.scheduler.pending()) - self.paused_tabs
+        self.followup_tabs = [tab for tab in self.tab_frames if tab != key and tab in pending]
+
+    def _poll_followup_tabs(self):
+        if self.manual_stop or self.run_all_requested or not self.scheduler:
+            self.followup_tabs.clear()
+            return
+        if self.running or self.scheduler.claimed or self.mobile_closing_accounts or self.auto_closing:
+            return
+        while self.followup_tabs:
+            key = self.followup_tabs.pop(0)
+            if key in self.paused_tabs or key not in self.scheduler.pending():
+                continue
+            if not self.account_picker.selected.get(key) and (
+                    self._chain_enabled(key) or not self._automatic_account_limit(key)):
+                self._log(f'[TAB {key}] Bỏ qua lượt chạy tiếp: kiểm tra cấu hình tài khoản.')
+                continue
+            self._run_one_checked(key, followup=True)
+            if key in self.running.values():
+                self.file_notebook.select(self.tab_frames[key])
+                return
+            self._log(f'[TAB {key}] Bỏ qua lượt chạy tiếp: không có tài khoản sẵn sàng.')
 
     def _reset_tab(self, key, *, confirm=True):
         """User-initiated reset of ONE TXT lane, not global batch state.
@@ -2755,6 +2848,9 @@ class VideoParallelApp(tk.Tk):
                 elif event=='account_closed':
                     self.auto_closing.pop(aid, None)
                     self._on_account_closed(aid)
+                    for key in self.tab_frames:
+                        if key in self.auto_runs:
+                            self._fill_automatic_slots(key)
                     if self.run_all_requested and not self.manual_stop:
                         self._dispatch(quiet=True)
                 elif event in ('automatic_site_blocked','retry_exhausted'):
@@ -2872,6 +2968,7 @@ class VideoParallelApp(tk.Tk):
             self._refresh_accounts()
             self._poll_mobile()
             self._poll_backup_runs()
+            self._poll_followup_tabs()
         except Exception as exc:
             try:
                 self.diagnostics.exception('UI_POLL_ERROR',exc)
@@ -3018,6 +3115,8 @@ class VideoParallelApp(tk.Tk):
     def _finish_job(self,aid, *, defer_dispatch=False, paused=False):
         key=self.running.pop(aid,None)
         if not key or not self.scheduler:return
+        if paused:
+            self.followup_tabs.clear()
         item=self.scheduler.items[key]
         danger=aid in self.account_hazard
         err=self.lane_errors.pop(aid,None)

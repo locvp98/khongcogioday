@@ -140,6 +140,7 @@ class RunOptions:
     reference_root: str = ""  # SOURCE/reference_video/<TXT>/<001.png>
     allow_previous_nonchain: bool = False  # ONLY explicit PAUSE transfer to new account
     allow_independent_after_chain: bool = False
+    open_batch_size: int = 4
 
 
 class JobJournal:
