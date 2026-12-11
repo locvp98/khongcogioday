@@ -40,7 +40,7 @@ class DiagnosticLog:
         self.session_file = self.directory / f'session_{self.session_id}.log'
         self.errors_file = self.directory / f'errors_{self.session_id}.log'
         self._lock = threading.Lock()
-        self.record('INFO', 'APP_START', 'Bắt đầu phiên chạy mới', version='1.3.39')
+        self.record('INFO', 'APP_START', 'Bắt đầu phiên chạy mới', version='1.3.40')
 
     def record(self, level: str, event: str, message: Any = '', **fields: Any) -> None:
         timestamp = datetime.now().astimezone().isoformat(timespec='seconds')

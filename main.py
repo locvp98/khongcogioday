@@ -58,45 +58,95 @@ def reveal(path: Path):
         subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(path)])
 
 
-REQUIRED_COUNTRY = 'CA'  # Canada
+ALLOWED_COUNTRIES = {'CA': 'Canada', 'US': 'Mỹ', 'JP': 'Nhật'}
+def _parse_trace(text):
+    kv = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+    return kv.get('ip'), kv.get('loc')
+
+
+def _json_parser(ip_key, country_key):
+    return lambda text: (lambda d: (d.get(ip_key), d.get(country_key)))(json.loads(text))
+
+
+# Most reliable first. Cloudflare's trace has no rate limit and no API key.
 GEO_SERVICES = (
-    ('https://api.ip.sb/geoip', lambda d: (d.get('ip'), d.get('country_code'))),
-    ('https://ipwho.is/', lambda d: (d.get('ip'), d.get('country_code'))),
-    ('https://api.country.is/', lambda d: (d.get('ip'), d.get('country'))),
-    ('https://ipapi.co/json/', lambda d: (d.get('ip'), d.get('country_code'))),
+    ('https://www.cloudflare.com/cdn-cgi/trace', _parse_trace),
+    ('https://1.1.1.1/cdn-cgi/trace', _parse_trace),
+    ('https://ipwho.is/', _json_parser('ip', 'country_code')),
+    ('https://ipinfo.io/json', _json_parser('ip', 'country')),
+    ('https://api.country.is/', _json_parser('ip', 'country')),
+    ('https://ipapi.co/json/', _json_parser('ip', 'country_code')),
+    ('https://api.ip.sb/geoip', _json_parser('ip', 'country_code')),
 )
+_GEO_CACHE = {'at': 0.0, 'value': None}
 
 
 def detect_public_country(timeout=6):
-    """Check the public IP through the Chromium executable used by Muse."""
-    from playwright.sync_api import sync_playwright
+    """Return (ip, country_code) of this machine's public IP, or raise OSError.
 
+    Tries several services; the check passes as soon as ONE answers. A successful
+    answer is reused for 20s so repeated clicks do not hit rate limits (HTTP 429).
+    """
+    import ssl
+    import urllib.request
+    if _GEO_CACHE['value'] and time.time() - _GEO_CACHE['at'] < 20:
+        return _GEO_CACHE['value']
+    try:
+        import certifi  # type: ignore
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
     failures = []
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            executable_path=playwright.chromium.executable_path, headless=True)
+    for url, parse in GEO_SERVICES:
         try:
-            for url, parse in GEO_SERVICES:
-                page = browser.new_page()
-                try:
-                    response = page.goto(url, wait_until='domcontentloaded', timeout=timeout * 1000)
-                    if response is None or not response.ok:
-                        status = 'không có phản hồi' if response is None else f'HTTP {response.status}'
-                        failures.append(f'{url.split("/")[2]}: {status}')
-                        continue
-                    body = page.locator('pre').first.inner_text(timeout=timeout * 1000)
-                    ip, country = parse(json.loads(body))
-                    if ip and country:
-                        return str(ip or '?'), str(country).upper()
-                    failures.append(f'{url.split("/")[2]}: phản hồi thiếu IP/quốc gia')
-                except Exception as exc:
-                    failures.append(f'{url.split("/")[2]}: {exc}')
-                finally:
-                    page.close()
-        finally:
-            browser.close()
-    details = ' | '.join(failures) or 'không có dịch vụ nào trả dữ liệu hợp lệ'
-    raise OSError(f'Không kiểm tra được IP/quốc gia từ các dịch vụ dự phòng: {details}')
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                ip, country = parse(resp.read().decode('utf-8'))
+            if country:
+                value = (str(ip or '?'), str(country).upper())
+                _GEO_CACHE.update(at=time.time(), value=value)
+                return value
+            failures.append(f'{url.split("/")[2]}: thiếu quốc gia')
+        except Exception as exc:  # try next service
+            failures.append(f'{url.split("/")[2]}: {str(exc)[:60]}')
+    raise OSError('Không kiểm tra được IP/quốc gia (đã thử ' + str(len(failures)) + ' dịch vụ): '
+                  + ' | '.join(failures[:4]))
+
+
+_MONTHS = {m: i for i, m in enumerate(
+    ('jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'), 1)}
+
+
+def classify_account_error(text):
+    t = (text or '').lower()
+    if re.search(r'giới hạn ngày|giới hạn sử dụng|hạn mức|video limit|daily limit|usage limit|quota', t):
+        return 'limit'
+    if 'hết thời gian chờ' in t or 'timeout' in t or 'timed out' in t:
+        return 'timeout'
+    if 'đăng nhập' in t or 'sign in' in t or 'log in' in t:
+        return 'login'
+    if 'captcha' in t or 'xác minh' in t or 'chặn' in t:
+        return 'blocked'
+    if 'targetclosed' in t or 'target closed' in t or 'closed' in t or 'chrome chưa' in t:
+        return 'browser'
+    return 'other'
+
+
+def parse_usage_reset(usage):
+    """'... Đặt lại: Dec 14 ...' -> datetime.date (next occurrence), or None."""
+    from datetime import date
+    found = re.search(r'Đặt lại:\s*([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})', usage or '')
+    month = _MONTHS.get(found[1].lower()) if found else None
+    if not month:
+        return None
+    today = date.today()
+    try:
+        when = date(today.year, month, int(found[2]))
+    except ValueError:
+        return None
+    if (today - when).days > 30:
+        when = when.replace(year=today.year + 1)
+    return when
 
 
 def renumber_accounts(accounts):
@@ -265,7 +315,7 @@ class VideoParallelApp(tk.Tk):
         super().__init__()
         system_scaling = float(self.tk.call('tk', 'scaling'))
         self.tk.call('tk', 'scaling', system_scaling * 1.15)
-        self.title('Muse Video Parallel Studio v1.3.39 · Tối ưu độ trễ giao diện')
+        self.title('Muse Video Parallel Studio v1.3.40 · Thêm TK khi đang chạy')
         screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
         width = min(1480, max(1, screen_width - 48))
         height = min(900, max(1, screen_height - 100))
@@ -298,6 +348,7 @@ class VideoParallelApp(tk.Tk):
             if isinstance(account.get('usage_snapshot'), str) and account['usage_snapshot']
         }
         self.usage_due = {}
+        self.account_notes = self._load_account_notes()
         self.usage_pending = set()
         self.usage_manual = set()
         self.mobile = None
@@ -356,7 +407,13 @@ class VideoParallelApp(tk.Tk):
         self.timeout_var = tk.IntVar(value=int(self.config_data.get('video_timeout',600)))
         self.pause_var = tk.IntVar(value=int(self.config_data.get('pause_seconds',15)))
         self.default_max_accounts_var = tk.IntVar(value=int(self.config_data.get('default_max_accounts',10)))
-        self.default_open_batch_size_var = tk.IntVar(value=int(self.config_data.get('default_open_batch_size',5)))
+        self.default_open_batch_size_var = tk.IntVar(value=int(self.config_data.get('default_open_batch_size',20)))
+        # Changing a default in Settings updates every tab immediately and is saved.
+        self._defaults_save_job = None
+        self.default_max_accounts_var.trace_add('write', lambda *_: self._apply_default_count(
+            'default_max_accounts', self.default_max_accounts_var, self.tab_account_limits))
+        self.default_open_batch_size_var.trace_add('write', lambda *_: self._apply_default_count(
+            'default_open_batch_size', self.default_open_batch_size_var, self.tab_open_batch_sizes))
         self.summary_var = tk.StringVar(value='Chưa chọn thư mục. Chọn thư mục có promt_video/*.txt.')
         self.notice_var = tk.StringVar(value='Sẵn sàng · mỗi TXT = một tab = một Chrome')
         self.account_choice_var = tk.StringVar()
@@ -473,7 +530,7 @@ class VideoParallelApp(tk.Tk):
         tk.Frame(sidebar,bg=BORDER,height=1).pack(fill='x',padx=18,pady=(4,12))
         tk.Label(sidebar,text='●  MAC DESKTOP' if IS_MAC else '●  WINDOWS DESKTOP',bg=SIDEBAR,fg=CYAN,
                  font=(UI_FONT,8,'bold'),anchor='w').pack(fill='x',padx=20,pady=(0,7))
-        tk.Label(sidebar,text='v1.3.39  ·  MP4 WORKFLOW',bg=SIDEBAR,fg='#77738e',
+        tk.Label(sidebar,text='v1.3.40  ·  MP4 WORKFLOW',bg=SIDEBAR,fg='#77738e',
                  font=(UI_FONT,8),anchor='w').pack(fill='x',padx=20,pady=(0,18))
 
         main=tk.Frame(shell,bg=BG)
@@ -872,7 +929,7 @@ class VideoParallelApp(tk.Tk):
         limit_entry.pack(side='left',ipady=5)
         self.tab_account_boxes[key]=group
         self.tab_mode_controls[key] = (mode, group)
-        batch_size = tk.StringVar(master=account_row, value=str(self.config_data.get('default_open_batch_size',5)))
+        batch_size = tk.StringVar(master=account_row, value=str(self.config_data.get('default_open_batch_size',20)))
         self.tab_open_batch_sizes[key] = batch_size
         self._lbl(account_row,'Số TK mở cùng lúc',size=10,color=MUTED).pack(side='left',padx=8)
         batch_entry = self._entry(account_row,batch_size,width=6)
@@ -1188,7 +1245,11 @@ class VideoParallelApp(tk.Tk):
 
     def _play_scene_video(self, path):
         try:
-            os.startfile(str(path))
+            if os.name == 'nt':
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            else:
+                import subprocess
+                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(path)])
         except OSError as exc:
             messagebox.showerror('Mở video', str(exc), parent=self)
 
@@ -1221,9 +1282,57 @@ class VideoParallelApp(tk.Tk):
         dialog.grab_set()
         dialog.focus_set()
 
-    def _apply_parallel_selection(self,key,requested):
-        if key in self.auto_runs or self.scheduler.account_for(key) or key in self.running.values():
+    def _tab_is_running(self,key):
+        return key in self.running.values()
+
+    def _add_accounts_to_running_tab(self,key,requested):
+        """Open the newly ticked accounts and let them take the remaining prompts."""
+        owner = next((o for o in self.parallel_runs if self.running.get(o)==key), None)
+        owner = owner or next((aid for aid,tab in self.running.items() if tab==key), None)
+        lane = self.lanes.get(owner)
+        admissions = getattr(lane,'admission_requests',None)
+        if admissions is None or key in self.pause_requested.values() or self.manual_stop:
             return False
+        blocked = self.account_hazard | self.mobile_closing_accounts
+        accounts = {a['id']:a for a in self.config_data['accounts']
+                    if a.get('enabled',True) and not account_limit_active(a)}
+        wanted = [aid for aid in dict.fromkeys(requested) if aid not in self.running]
+        added = [aid for aid in wanted if aid in accounts and aid not in blocked]
+        members = list(self.parallel_runs.get(owner,(owner,)))
+        for aid in added:
+            old_lane = self.lanes.get(aid)
+            worker = None
+            if old_lane is not None and old_lane is not lane:
+                old_lane.send('quit')
+                worker = old_lane.worker
+            self.lanes[aid] = lane
+            self.running[aid] = key
+            self.account_picker.opened.add(aid)
+            self.account_status[aid] = 'Đang chuẩn bị tham gia'
+            if aid not in members:
+                members.append(aid)
+            if key in self.auto_runs:
+                self.auto_failed_accounts.discard(aid)
+                self.auto_slots.setdefault(key,set()).add(aid)
+                self.auto_tried.setdefault(key,set()).add(aid)
+                self.auto_limits[key] = max(self.auto_limits.get(key,0), len(self.auto_slots[key]))
+            admissions.put((accounts[aid],worker))
+        if added:
+            self.parallel_runs[owner] = tuple(members)
+            if key not in self.auto_runs:
+                current = self.account_picker.parallel.get(key,())
+                self.account_picker.parallel[key] = tuple(dict.fromkeys(
+                    (*current, *(a for a in added if a != self.account_picker.selected.get(key)))))
+            self._log(f'[{key}] Thêm {len(added)} tài khoản vào lượt đang chạy.')
+            self._refresh_accounts()
+        skipped = len(wanted)-len(added)
+        self.notice_var.set(f'Đang mở thêm {len(added)} tài khoản cho {key}.'
+                            + (f' Bỏ qua {skipped} TK đang lỗi/hết lượt.' if skipped else ''))
+        return True
+
+    def _apply_parallel_selection(self,key,requested):
+        if self._tab_is_running(key):
+            return self._add_accounts_to_running_tab(key,requested)
         picker = self.account_picker
         requested = tuple(dict.fromkeys(requested))
         current_primary = self.scheduler.account_for(key) or picker.selected.get(key)
@@ -1295,6 +1404,7 @@ class VideoParallelApp(tk.Tk):
         candidates = {a['id'] for a in available} | set(configured) | running_here | ({primary} if primary else set())
         available = [a for a in self.config_data['accounts'] if a['id'] in candidates]
         primary_locked = bool(primary and (key in self.scheduler.claimed or primary in running_here))
+        live = self._tab_is_running(key)
         if self.parallel_dialog is not None and self.parallel_dialog.winfo_exists():
             self.parallel_dialog.lift()
             return
@@ -1304,7 +1414,9 @@ class VideoParallelApp(tk.Tk):
         dialog.title('Chọn tài khoản cho tab')
         dialog.transient(self)
         dialog.configure(bg=BG)
-        self._lbl(dialog,'Tài khoản chọn đầu tiên sẽ làm tài khoản chính; các tài khoản sau chạy song song.',size=9,color=MUTED).pack(
+        self._lbl(dialog,('Tab đang chạy: tích thêm tài khoản rồi bấm Áp dụng. Tài khoản đang chạy bị khóa.'
+                          if live else
+                          'Tài khoản chọn đầu tiên sẽ làm tài khoản chính; các tài khoản sau chạy song song.'),size=9,color=MUTED).pack(
             anchor='w',padx=16,pady=(14,8))
         choices = {}
         selection_order = [aid for aid in (primary, *configured) if aid]
@@ -1390,7 +1502,7 @@ class VideoParallelApp(tk.Tk):
         # --- scrollable list of accounts ---
         list_frame = tk.Frame(dialog,bg=BG)
         list_frame.pack(fill='both',expand=True,padx=(16,6))
-        canvas = tk.Canvas(list_frame,bg=BG,highlightthickness=0,borderwidth=0,height=360,width=260)
+        canvas = tk.Canvas(list_frame,bg=BG,highlightthickness=0,borderwidth=0,height=360,width=640)
         scroll = ttk.Scrollbar(list_frame,orient='vertical',command=canvas.yview)
         canvas.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right',fill='y')
@@ -1412,21 +1524,32 @@ class VideoParallelApp(tk.Tk):
         dialog.bind('<MouseWheel>',on_wheel)
         for account in available:
             aid = account['id']
-            var = tk.BooleanVar(value=(aid == primary or aid in configured or
-                (aid in running_here and self.account_status.get(aid) != 'Trống')))
+            if live:
+                # Only accounts already working are ticked + locked; the rest are free to add.
+                locked = aid in self.running
+                var = tk.BooleanVar(value=locked)
+            else:
+                var = tk.BooleanVar(value=(aid == primary or aid in configured or
+                    (aid in running_here and self.account_status.get(aid) != 'Trống')))
+                locked = ((aid == primary and primary_locked) or
+                          (aid in running_here and self.account_status.get(aid) != 'Trống'))
             choices[aid] = var
-            locked = ((aid == primary and primary_locked) or
-                      (aid in running_here and self.account_status.get(aid) != 'Trống'))
             if locked:
                 locked_ids.add(aid)
             by_number[number_of.get(aid,0)] = (var,locked)
             if not locked:
                 selectable.append(var)
-            tk.Checkbutton(inner,text=account['label'],variable=var,bg=BG,fg=FG,
+            row = tk.Frame(inner,bg=BG)
+            row.pack(fill='x',anchor='w')
+            tk.Checkbutton(row,text=account['label'],variable=var,bg=BG,fg=FG,
                            selectcolor=PANEL,activebackground=BG,activeforeground=FG,
                            command=lambda account_id=aid:toggle_one(account_id),
-                           state='disabled' if locked else 'normal').pack(
-                anchor='w',padx=0,pady=3)
+                           state='disabled' if locked else 'normal').pack(side='left',pady=3)
+            note_text, note_color = (('● Đang chạy', GREEN) if live and locked
+                                     else self._account_note(aid))
+            if note_text:
+                tk.Label(row,text=note_text,bg=BG,fg=note_color,font=(UI_FONT,9),
+                         anchor='w').pack(side='left',padx=(10,0))
         all_box.configure(state='normal' if selectable else 'disabled')
         update_all()
 
@@ -1438,6 +1561,16 @@ class VideoParallelApp(tk.Tk):
             requested = tuple(aid for aid in selection_order if aid in choices and choices[aid].get())
             requested += tuple(aid for aid, var in choices.items()
                                if var.get() and aid not in requested)
+            if live and self._tab_is_running(key):
+                # Same VPN rule as starting a run.
+                dialog.destroy()
+                def add_now():
+                    if not self._apply_parallel_selection(key,requested):
+                        messagebox.showwarning('Chọn tài khoản',
+                            'Tab đang dừng/PAUSE nên chưa thêm được tài khoản.',parent=self)
+                    self._refresh_tab_account_choices()
+                self._vpn_gate(add_now)
+                return
             if not self._apply_parallel_selection(key,requested):
                 messagebox.showwarning('Chọn tài khoản','Có tài khoản vừa đổi trạng thái. Hãy mở lại danh sách.',parent=dialog)
             dialog.destroy()
@@ -1533,7 +1666,10 @@ class VideoParallelApp(tk.Tk):
             mode, group = self.tab_mode_controls[key]
             mode.configure(state='disabled' if busy else 'normal')
             group_text = 'Chọn Tài Khoản'
-            group.configure(state='disabled' if busy else 'normal', text=group_text)
+            # While a tab runs (not chain / not pausing) more accounts may still be added.
+            can_add = (not chain and key in self.running.values() and key not in self.backup_runs
+                       and key not in self.pause_requested.values())
+            group.configure(state='disabled' if busy and not can_add else 'normal', text=group_text)
             button=self.tab_pause_buttons[key]
             if key in self.pause_requested.values():
                 button.configure(text='⏸ ĐANG NGẮT',state='disabled',bg='#715b40')
@@ -1705,6 +1841,27 @@ class VideoParallelApp(tk.Tk):
             self._schedule_usage_redraw()
         self._refresh_tab_account_choices()
 
+    def _apply_default_count(self, name, variable, tab_fields):
+        try:
+            value = int(variable.get())
+        except (tk.TclError, ValueError):
+            return  # field is empty / still being typed
+        if not 1 <= value <= 999:
+            return
+        for field in tab_fields.values():
+            field.set(str(value))
+        self.config_data[name] = value
+        if self._defaults_save_job is not None:
+            self.after_cancel(self._defaults_save_job)
+        self._defaults_save_job = self.after(600, self._save_default_counts)
+
+    def _save_default_counts(self):
+        self._defaults_save_job = None
+        try:
+            save_settings(self.config_data, self.data_root)
+        except OSError as exc:
+            self._log(f'Không lưu được số tài khoản mặc định: {exc}')
+
     def _scroll_muse_accounts(self, event):
         if event.delta:
             steps = max(1, abs(event.delta) // 120) if os.name == 'nt' else abs(event.delta)
@@ -1712,7 +1869,10 @@ class VideoParallelApp(tk.Tk):
         return 'break'
 
     def _scroll_settings(self, event):
-        widget = self.winfo_containing(event.x_root, event.y_root)
+        try:
+            widget = self.winfo_containing(event.x_root, event.y_root)
+        except KeyError:  # Tk 'popdown' of an open combobox has no Python widget
+            return None
         while widget is not None:
             if widget is self.settings_page and event.delta:
                 steps = max(1, abs(event.delta) // 120) if os.name == 'nt' else abs(event.delta)
@@ -1727,6 +1887,79 @@ class VideoParallelApp(tk.Tk):
         if not self.usage_redraw_pending:
             self.usage_redraw_pending = True
             self.after_idle(self._draw_usage_bars)
+
+    # ---- per-account problem notes (shown next to each account in the picker) ----
+    def _notes_path(self):
+        return self.data_root / 'account_notes.json'
+
+    def _load_account_notes(self):
+        try:
+            data = json.loads(self._notes_path().read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_account_notes(self):
+        try:
+            path = self._notes_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix('.tmp')
+            temp.write_text(json.dumps(self.account_notes, ensure_ascii=False, indent=1), encoding='utf-8')
+            os.replace(temp, path)
+        except OSError:
+            pass
+
+    def _record_account_error(self, aid, error):
+        from datetime import datetime
+        self.account_notes[aid] = {'kind': classify_account_error(error), 'error': str(error)[:300],
+                                   'at': datetime.now().astimezone().isoformat(timespec='seconds')}
+        self._save_account_notes()
+
+    def _clear_account_note(self, aid):
+        if self.account_notes.pop(aid, None) is not None:
+            self._save_account_notes()
+
+    NOTE_FRESH_MINUTES = 30  # Muse limits were seen to clear within minutes; older notes are only history
+
+    def _account_note(self, aid):
+        """(text, colour) shown to the right of an account; ('', MUTED) when nothing is known."""
+        from datetime import datetime, date
+        usage = self.account_usage.get(aid, '') or ''
+        note = self.account_notes.get(aid)
+        if note:
+            kind = note.get('kind', 'other')
+            when, ago, age = '', '', None
+            try:
+                moment = datetime.fromisoformat(note['at'])
+                when = moment.strftime('%H:%M %d/%m')
+                age = max(0, int((datetime.now().astimezone() - moment).total_seconds() // 60))
+                ago = (f'{age} phút trước' if age < 60 else
+                       f'{age // 60} giờ {age % 60:02d} phút trước' if age < 1440 else
+                       f'{age // 1440} ngày trước')
+            except (KeyError, ValueError):
+                pass
+            labels = {'limit': ('Muse báo giới hạn video', RED),
+                      'timeout': ('Hết giờ chờ video (kiểm tra chat Muse)', AMBER),
+                      'login': ('Mất đăng nhập', AMBER),
+                      'blocked': ('Muse chặn / yêu cầu xác minh', RED),
+                      'browser': ('Chrome bị đóng / lỗi trình duyệt', AMBER)}
+            text, color = labels.get(kind, ('Lỗi: ' + str(note.get('error', ''))[:60], AMBER))
+            stale = age is not None and age >= self.NOTE_FRESH_MINUTES
+            parts = [('○ Từng: ' if stale else ('⛔ ' if color == RED else '⚠ ')) + text]
+            parts += [x for x in (when, ago) if x]
+            if kind == 'limit':
+                parts.append('có thể đã hết, thử lại' if stale else
+                             'Muse không báo giờ reset, thường tự hết sau ít phút')
+            elif stale:
+                parts.append('có thể đã ổn')
+            return ' · '.join(parts), (MUTED if stale else color)
+        if usage.startswith('ĐÃ CHẠM GIỚI HẠN'):
+            reset = parse_usage_reset(usage)
+            text = '⛔ Hết token bổ sung'
+            if reset:
+                text += f' · gói Usage đặt lại {reset.day:02d}/{reset.month:02d}'
+            return text, RED
+        return '', MUTED
 
     @staticmethod
     def _additional_tokens_match(usage):
@@ -2401,7 +2634,7 @@ class VideoParallelApp(tk.Tk):
         try:
             batch_size = max(1, min(999, int(batch_field.get())))
         except ValueError:
-            batch_size = int(self.config_data.get('default_open_batch_size',5))
+            batch_size = int(self.config_data.get('default_open_batch_size',20))
         batch_field.set(str(batch_size))
         opts=RunOptions(file_path=item.source,output_root=item.output,direct_folder=True,media_type='video',
                         chain_last_frame=chain,
@@ -2479,7 +2712,7 @@ class VideoParallelApp(tk.Tk):
         if getattr(self,'_vpn_checking',False):
             return
         self._vpn_checking=True
-        self.notice_var.set('Đang kiểm tra VPN (cần IP Canada)…')
+        self.notice_var.set('Đang kiểm tra VPN (cần IP Canada / Mỹ / Nhật)…')
         box={}
         def work():
             try: box['result']=detect_public_country()
@@ -2491,17 +2724,17 @@ class VideoParallelApp(tk.Tk):
             self._vpn_checking=False
             if 'result' in box:
                 ip,country=box['result']
-                if country==REQUIRED_COUNTRY:
-                    self.notice_var.set(f'VPN OK · Canada ({ip}). Đang chạy…')
+                if country in ALLOWED_COUNTRIES:
+                    self.notice_var.set(f'VPN OK · {ALLOWED_COUNTRIES[country]} ({ip}). Đang chạy…')
                     proceed();return
-                msg=(f'CHƯA BẬT VPN CANADA — không chạy.\n\nIP hiện tại: {ip}\nQuốc gia: {country}\n\n'
-                     'Hãy bật Proton VPN và chọn Canada (CA), rồi bấm chạy lại.')
+                msg=(f'CHƯA BẬT VPN ĐÚNG QUỐC GIA — không chạy.\n\nIP hiện tại: {ip}\nQuốc gia: {country}\n\n'
+                     'Hãy bật Proton VPN và chọn Canada, Mỹ hoặc Nhật, rồi bấm chạy lại.')
             else:
                 msg=('Không kiểm tra được VPN nên không chạy.\n\n'
                      f'{box["error"]}\n\nKiểm tra kết nối mạng/VPN rồi bấm chạy lại.')
-            self.notice_var.set('⚠ Chưa bật VPN Canada — đã chặn chạy.')
+            self.notice_var.set('⚠ Chưa bật VPN Canada/Mỹ/Nhật — đã chặn chạy.')
             self._log('[VPN] '+msg.replace('\n',' '))
-            messagebox.showerror('Chưa bật VPN Canada',msg,parent=self)
+            messagebox.showerror('Chưa bật VPN',msg,parent=self)
         wait()
 
     def _run_one_checked(self,key,*,followup=False):
@@ -2782,6 +3015,10 @@ class VideoParallelApp(tk.Tk):
                     self._log(f'[{aid}] {data}')
                     if 'TẠM NGƯNG' in str(data) or 'Chưa mở lại an toàn' in str(data):
                         self.account_hazard.add(aid)
+                elif event == 'account_error' and isinstance(data, dict):
+                    self._record_account_error(data.get('id', aid), data.get('error', ''))
+                elif event == 'account_ok' and isinstance(data, dict):
+                    self._clear_account_note(data.get('id', aid))
                 elif event == 'daily_limit':
                     member = data['id']
                     account = next((a for a in self.config_data['accounts'] if a['id']==member), None)

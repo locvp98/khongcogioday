@@ -12,6 +12,7 @@ import hashlib
 import json
 import queue
 import re
+import sys
 import threading
 import time
 import traceback
@@ -31,7 +32,40 @@ from settings_store import batch_profile
 
 DEFAULT_URL = 'https://muse.ai/'
 # A temporarily suspended Chrome is retried every five minutes while the run has unfinished work.
-CHROME_RECOVERY_DELAY_SECONDS = 300
+# Auto-close Muse promo popups (e.g. "Connect to shop smarter and faster with Muse")
+# that cover the prompt box. Runs inside every page, independent of the Python loops.
+POPUP_KILLER_JS = r"""
+(() => {
+  if (window.__museKillPopups) return;
+  window.__museKillPopups = true;
+  const PROMO = ['Connect to shop smarter', 'shop smarter and faster'];
+  function closeOne() {
+    try {
+      let hit = null;
+      for (const t of PROMO) {
+        const r = document.evaluate('//*[contains(text(),"' + t + '")]', document, null,
+                                    XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+        if (r.singleNodeValue) { hit = r.singleNodeValue; break; }
+      }
+      if (!hit) return;
+      let node = hit;
+      for (let i = 0; i < 12 && node; i++, node = node.parentElement) {
+        const btn = node.querySelector('button[aria-label*="close" i],button[aria-label*="dismiss" i],[role="button"][aria-label*="close" i]');
+        if (btn) { btn.click(); return; }
+      }
+      node = hit;
+      for (let i = 0; i < 12 && node; i++, node = node.parentElement) {
+        const icons = [...node.querySelectorAll('button')].filter(b => !(b.innerText || '').trim() && b.querySelector('svg'));
+        if (icons.length) { icons[0].click(); return; }
+      }
+      document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true}));
+    } catch (e) {}
+  }
+  setInterval(closeOne, 1000);
+})();
+"""
+
+CHROME_RECOVERY_DELAY_SECONDS = 10
 PROMPT_EDITOR_TIMEOUT_MS = 30_000
 PROMPT_EDITOR_ATTEMPTS = 3
 
@@ -328,6 +362,8 @@ class BrowserWorker(VideoMixin, BaseWorker):
         self.emit('import_muse_session',status)
 
     async def _set_window_state(self, page, state):
+        if sys.platform == 'darwin':
+            return  # macOS: minimized Chrome stops rendering Muse; keep windows visible.
         try:
             cdp = await page.context.new_cdp_session(page)
             try:
@@ -377,12 +413,30 @@ class BrowserWorker(VideoMixin, BaseWorker):
                     # automation state unmodified and keep the browser clean.
                     ignore_default_args=['--disable-blink-features=AutomationControlled'])
         chromium_exe = self.playwright.chromium.executable_path
-        if background:
+        if background and sys.platform != 'darwin':
             args['args'] = ['--start-minimized']
         self.log(f'[{account_id}] Chromium đang dùng: {chromium_exe}')
-        context = await self.playwright.chromium.launch_persistent_context(
-            executable_path=chromium_exe, **args)
+        # macOS: prefer the installed Google Chrome. Windows/Linux keep the bundled Chromium.
+        context = None
+        if sys.platform == 'darwin':
+            try:
+                context = await self.playwright.chromium.launch_persistent_context(
+                    channel='chrome', **args)
+            except Exception:
+                context = None
+        if context is None:
+            context = await self.playwright.chromium.launch_persistent_context(
+                executable_path=chromium_exe, **args)
         self._watch_manual_downloads(context, account_id)
+        try:
+            await context.add_init_script(POPUP_KILLER_JS)
+            for _pg in list(context.pages):
+                try:
+                    await _pg.evaluate(POPUP_KILLER_JS)
+                except Exception:
+                    pass
+        except Exception as exc:
+            self.log(f'[{account_id}] Không cài được bộ tự tắt popup: {type(exc).__name__}')
         try:
             # Old v1.4-v1.7 profiles might restore multiple tabs from one account.
             # Keep exactly one managed page; this version never adds extra tabs.
@@ -987,7 +1041,9 @@ class BrowserWorker(VideoMixin, BaseWorker):
         ready = []
         slots_by_id = {slot['account_id']: slot for slot in slots}
 
-        async def probe(account):
+        async def probe(account, position=0):
+            if position:
+                await asyncio.sleep(position * 0.5)   # stagger Chrome launches
             result = await self._probe_account(
                 account, selector, background=background, prompt_attempts=1)
             _, page = result
@@ -1000,7 +1056,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                 break
             batch = enabled[offset:offset + batch_size]
             self.log(f'[KHỞI ĐỘNG] Kiểm tra nhóm {offset + 1}–{offset + len(batch)}/{len(enabled)} · {len(batch)} Chrome.')
-            ready.extend(await asyncio.gather(*(probe(account) for account in batch)))
+            ready.extend(await asyncio.gather(*(probe(account, i) for i, account in enumerate(batch))))
         by_id = {a['id']:page for a,page in ready if page is not None}
         workers = [(slot, by_id[slot['account_id']]) for slot in slots
                    if slot['account_id'] in by_id]
@@ -1257,8 +1313,29 @@ class BrowserWorker(VideoMixin, BaseWorker):
                 return None
             self.emit('account', {'id': aid, 'state': 'Đang kiểm tra để mở lại Chrome', 'job': ''})
             try:
+                # Close the failed Chrome and open a brand-new one for this account.
+                fresh = None
+                try:
+                    # Close quietly: _close_account() would emit 'account_closed', which
+                    # the UI treats as the user closing Chrome and PAUSEs the tab.
+                    stale = self.sessions.pop(aid, None)
+                    self.extra_tabs.pop(aid, None)
+                    self.prepared_signature = ()
+                    if stale is not None:
+                        try:
+                            await stale.context.close()
+                        except Exception:
+                            pass
+                    _, fresh = await self._resettable_await(
+                        self._probe_account(account, selector))
+                except ResetRequested:
+                    raise
+                except Exception as exc:
+                    self.log(f'[{label}] Không mở được Chrome mới: {str(exc).splitlines()[0][:160]}')
+                if fresh is None:
+                    raise UnreadyAccount('Chrome mới chưa sẵn sàng.')
                 page = await self._resettable_await(
-                    self._isolate_resume_history(account, old_page, selector, label, 0))
+                    self._isolate_resume_history(account, fresh, selector, label, 0))
                 self.log(f'[{label}] Đã kiểm tra lại Chrome sau thời gian nghỉ; chỉ nhận phản hồi mới sau Send.')
                 self.emit('account', {'id': aid, 'state': 'Đã khôi phục · 1 Chrome / 1 luồng', 'job': ''})
                 return page
@@ -1266,7 +1343,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                 raise
             except Exception as exc:
                 self.log(f'[{label}] Chưa mở lại an toàn: {str(exc).splitlines()[0][:200]}. '
-                         'Chỉ thử tiếp sau 5 phút nếu vẫn còn prompt.')
+                         'Thử mở Chrome mới lại sau vài giây nếu vẫn còn prompt.')
         return None
 
     async def _chain_browser(self, accounts: list[dict]):
@@ -1313,6 +1390,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                     journal.status[idx]['transfer_from_pause'] = True
                 journal.status[idx]['reference_sha256'] = (digest_file(selected_ref) if selected_ref else '')
                 journal.mark(idx, 'done', account=aid)
+                self.emit('account_ok', {'id': aid})
                 try:
                     self.log(f'[NỐI CẢNH] Đã lưu {journal.image_path(idx).name}; đang lấy frame cuối (FFmpeg chỉ đọc đoạn cuối MP4).')
                     self.emit('job_phase', {'job_id': idx+1, 'account': aid,
@@ -1368,6 +1446,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                 # A result may already exist on Muse; do not automatically
                 # resubmit and create a second result for this same scene.
                 journal.mark(idx, 'failed', account=aid, error=str(exc))
+                self.emit('account_error', {'id': aid, 'error': str(exc)})
                 self.emit('error_detail', f'VIDEO_REQUIRES_REVIEW tab={options.file_path.stem} job_id={idx+1}\n' + traceback.format_exc())
                 self.log(f'[CẦN KIỂM TRA VIDEO] #{idx+1:03d}: {exc}. '
                          'Không tự gửi lại; hãy tải/xác minh video trên Muse, hoặc RESET có xác nhận.')
@@ -1377,6 +1456,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                 return None, page
             except Exception as exc:
                 journal.mark(idx, 'failed', account=aid, error=str(exc))
+                self.emit('account_error', {'id': aid, 'error': str(exc)})
                 self.emit('error_detail', f'CHAIN_VIDEO_FAILED tab={options.file_path.stem} job_id={idx+1}\n' + traceback.format_exc())
                 self.log(f'[NỐI CẢNH] Prompt #{idx+1:03d} lỗi: {exc}')
                 if self._pause_is_requested():
@@ -1751,6 +1831,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                                                 journal.image_path(idx), opts.timeout_seconds, opts.crop_16_9,
                                                 stage=on_stage)
                             journal.mark(idx, 'done', account=session.account_id)
+                            self.emit('account_ok', {'id': session.account_id})
                             self.log(f'[{session.label}] Lưu {journal.image_path(idx).name} từ prompt #{idx+1}')
                             break
                         except PauseRequested:
@@ -1761,6 +1842,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                             break
                         except SiteBlocked as exc:
                             journal.mark(idx, 'failed', account=session.account_id, error=str(exc))
+                            self.emit('account_error', {'id': session.account_id, 'error': str(exc)})
                             daily_limit = str(exc).startswith('Muse báo giới hạn ngày:')
                             if daily_limit:
                                 self.emit('daily_limit', {'id': account_id, 'until': time.time() + 86400})
@@ -1781,6 +1863,7 @@ class BrowserWorker(VideoMixin, BaseWorker):
                             break
                         except Exception as exc:
                             journal.mark(idx, 'failed', account=session.account_id, error=str(exc))
+                            self.emit('account_error', {'id': session.account_id, 'error': str(exc)})
                             self.log(f'[{session.label}] Lỗi prompt #{idx+1}: {exc}')
                             if automatic:
                                 tasks.put_nowait((0, idx))
@@ -1885,8 +1968,10 @@ class BrowserWorker(VideoMixin, BaseWorker):
         if admissions is not None:
             opening_slots = asyncio.Semaphore(max(1, opts.open_batch_size))
 
-            async def admit(account, previous_worker):
+            async def admit(account, previous_worker, delay=0):
                 aid = account['id']
+                if delay:
+                    await asyncio.sleep(delay)   # stagger Chrome launches
                 if previous_worker is not None:
                     await asyncio.to_thread(previous_worker.join,45)
                     if previous_worker.is_alive():
@@ -1917,12 +2002,15 @@ class BrowserWorker(VideoMixin, BaseWorker):
                 while consumers or (not admissions.empty() and not self.stop_event.is_set()
                                     and not self._pause_is_requested()):
                     if not self.stop_event.is_set() and not self._pause_is_requested():
+                        batch = 0
                         while True:
                             try:
                                 account, previous_worker = admissions.get_nowait()
                             except queue.Empty:
                                 break
-                            consumers.add(asyncio.create_task(admit(account,previous_worker)))
+                            consumers.add(asyncio.create_task(
+                                admit(account,previous_worker,batch * 0.5)))
+                            batch += 1
                     if not consumers:
                         break
                     done, consumers = await asyncio.wait(consumers,timeout=.2,

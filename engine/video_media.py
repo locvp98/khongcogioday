@@ -1196,7 +1196,7 @@ class VideoMixin:
             # Muse may post a draft, then later verify/trim and return an
             # updated MP4. Allow a brief settling interval for corrections.
             settle = 12.0 if requested_duration(prompt) is not None else 4.0
-            url = await self._wait_for_new_video(page, before, min(timeout_seconds, 240), stage,
+            url = await self._wait_for_new_video(page, before, timeout_seconds, stage,
                                                   excluded_text=video_request,
                                                   before_assistants=before_assistants,
                                                   settle_seconds=settle,

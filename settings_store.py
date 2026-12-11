@@ -43,7 +43,7 @@ DEFAULTS = {
     'video_timeout': 600,
     'pause_seconds': 15,
     'default_max_accounts': 10,
-    'default_open_batch_size': 5,
+    'default_open_batch_size': 20,
     'selectors': {
         'prompt': 'textarea[aria-label="Message"]',
         'generate': 'button[aria-label="Send"]',

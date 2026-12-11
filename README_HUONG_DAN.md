@@ -1,4 +1,4 @@
-# Muse Video Parallel Studio v1.3.39 — TỐI ƯU ĐỘ TRỄ GIAO DIỆN
+# Muse Video Parallel Studio v1.3.40
 
 Có thể thêm không giới hạn tài khoản Muse. Nút **+ Thêm TK & mở Chrome** tạo tài khoản mới rồi mở Chrome riêng để đăng nhập. Nhãn `Muse 3 | acc_03` được ghim đầu tiêu đề tab Muse và đặt làm tên profile Chrome để nhận diện cửa sổ. Sau khi tab chạy xong, app kiểm tra số MP4 hợp lệ so với số prompt, chỉ chạy lại các cảnh còn thiếu/lỗi thêm một lượt và lưu lại kết quả. MP4 hợp lệ đã xong được giữ nguyên. Chọn tài khoản chính và **Dự phòng** cho từng tab trên PC hoặc APK trước khi chạy. Tab có dự phòng chạy theo thứ tự cảnh để có frame cuối từ MP4 đã xác minh. Cảnh chưa xong sau 20 phút sẽ được gửi sang tài khoản còn lại sau khi Chrome cũ đã đóng. Mỗi cảnh được chuyển tối đa hai lần, rồi dừng ở **Cần kiểm tra** nếu vẫn thiếu MP4.
 
